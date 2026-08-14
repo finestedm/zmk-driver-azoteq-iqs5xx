@@ -117,6 +117,7 @@
 
 // Axes configuration.
 #define IQS5XX_XY_CONFIG_0 0x0669
+#define IQS5XX_MAX_MULTITOUCHES 0x066A
 #define IQS5XX_FLIP_X BIT(0)
 #define IQS5XX_FLIP_Y BIT(1)
 #define IQS5XX_SWITCH_XY_AXIS BIT(2)
@@ -156,6 +157,11 @@ struct iqs5xx_config {
     // Adaptive gain for small relative pointer deltas.
     uint16_t low_speed_gain_percent;
     uint16_t low_speed_threshold;
+
+    // Driver-recognized three-finger horizontal swipe.
+    bool three_finger_swipe;
+    bool three_finger_swipe_invert_x;
+    uint8_t three_finger_swipe_threshold_percent;
 
     // Startup and calibration behavior.
     bool skip_software_reset;
@@ -197,6 +203,10 @@ struct iqs5xx_data {
     uint16_t y_resolution;
     int16_t low_speed_x_remainder;
     int16_t low_speed_y_remainder;
+    bool three_finger_session_active;
+    bool three_finger_swipe_triggered;
+    uint16_t three_finger_start_x;
+    uint16_t three_finger_start_y;
     // Scroll accumulators.
     int16_t scroll_x_acc;
     int16_t scroll_y_acc;

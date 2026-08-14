@@ -29,6 +29,10 @@ LOG_MODULE_REGISTER(iqs5xx, CONFIG_INPUT_LOG_LEVEL);
  */
 #define IQS5XX_I2C_RETRIES 10
 #define IQS5XX_I2C_RETRY_BACKOFF_US 250
+#define IQS5XX_POINTER_BURST_SIZE 13
+#define IQS5XX_THREE_FINGER_BURST_SIZE 27
+#define IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE INPUT_BTN_3
+#define IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE INPUT_BTN_4
 
 static int iqs5xx_i2c_write_with_retry(const struct device *dev,
                                        const uint8_t *buf, size_t len) {
@@ -343,6 +347,80 @@ static void iqs5xx_update_edge_motion(struct iqs5xx_data *data, int16_t rel_x, i
     }
 }
 
+static uint16_t iqs5xx_three_finger_centroid(const uint16_t positions[3]) {
+    return ((uint32_t)positions[0] + positions[1] + positions[2]) / 3;
+}
+
+static bool iqs5xx_handle_three_finger_swipe(struct iqs5xx_data *data, uint8_t num_fingers,
+                                             const uint16_t finger_x[3],
+                                             const uint16_t finger_y[3]) {
+    const struct iqs5xx_config *config = data->dev->config;
+
+    if (!config->three_finger_swipe) {
+        return false;
+    }
+
+    if (data->three_finger_session_active) {
+        if (num_fingers == 0) {
+            data->three_finger_session_active = false;
+            data->three_finger_swipe_triggered = false;
+            return true;
+        }
+        if (num_fingers != 3) {
+            return true;
+        }
+    } else {
+        if (num_fingers != 3 || data->x_resolution == 0 || data->y_resolution == 0) {
+            return false;
+        }
+
+        data->three_finger_session_active = true;
+        data->three_finger_swipe_triggered = false;
+        data->three_finger_start_x = iqs5xx_three_finger_centroid(finger_x);
+        data->three_finger_start_y = iqs5xx_three_finger_centroid(finger_y);
+        return true;
+    }
+
+    if (data->three_finger_swipe_triggered) {
+        return true;
+    }
+
+    int32_t delta_x = (int32_t)iqs5xx_three_finger_centroid(finger_x) -
+                      data->three_finger_start_x;
+    int32_t delta_y = (int32_t)iqs5xx_three_finger_centroid(finger_y) -
+                      data->three_finger_start_y;
+    if (config->three_finger_swipe_invert_x) {
+        delta_x = -delta_x;
+    }
+
+    uint32_t abs_delta_x = delta_x < 0 ? (uint32_t)-delta_x : (uint32_t)delta_x;
+    uint32_t abs_delta_y = delta_y < 0 ? (uint32_t)-delta_y : (uint32_t)delta_y;
+    uint8_t threshold_percent = config->three_finger_swipe_threshold_percent;
+    if (threshold_percent < 1) {
+        threshold_percent = 1;
+    } else if (threshold_percent > 50) {
+        threshold_percent = 50;
+    }
+
+    uint16_t threshold = ((uint32_t)data->x_resolution * threshold_percent) / 100;
+    if (threshold == 0) {
+        threshold = 1;
+    }
+
+    /* Require a clearly horizontal motion to avoid firing on finger placement
+     * or a mostly vertical three-finger gesture. */
+    if (abs_delta_x < threshold || abs_delta_x * 2 < abs_delta_y * 3) {
+        return true;
+    }
+
+    uint16_t code = delta_x < 0 ? IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE
+                                : IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE;
+    input_report_key(data->dev, code, 1, true, K_FOREVER);
+    input_report_key(data->dev, code, 0, true, K_FOREVER);
+    data->three_finger_swipe_triggered = true;
+    return true;
+}
+
 static void iqs5xx_button_release_work_handler(struct k_work *work) {
     struct k_work_delayable *dwork = k_work_delayable_from_work(work);
     struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, button_release_work);
@@ -363,12 +441,16 @@ static void iqs5xx_work_handler(struct k_work *work) {
     uint8_t num_fingers;
     int16_t rel_x, rel_y;
     uint16_t abs_x, abs_y;
+    uint16_t finger_x[3] = {0};
+    uint16_t finger_y[3] = {0};
     int ret;
 
     /*
      * Single burst read of all per-event status plus relative and absolute
-     * coordinates (0x000D..0x0019, 13 bytes). Chip auto-increments the
-     * register pointer within a comm window. Order on the wire:
+     * coordinates. The normal path reads 13 bytes through finger 1 Y. When
+     * three-finger swipe is enabled, 27 bytes are read through finger 3 Y.
+     * Chip auto-increments the register pointer within a comm window. The
+     * common prefix is:
      *
      *   buf[0] 0x000D GESTURE_EVENTS_0
      *   buf[1] 0x000E GESTURE_EVENTS_1
@@ -393,8 +475,10 @@ static void iqs5xx_work_handler(struct k_work *work) {
      * path on chip-reset signaling — buf contents are nonsense in that
      * state but we just discard them and ack.
      */
-    uint8_t buf[13];
-    ret = iqs5xx_read_burst(dev, IQS5XX_GESTURE_EVENTS_0, buf, sizeof(buf));
+    uint8_t buf[IQS5XX_THREE_FINGER_BURST_SIZE];
+    size_t burst_size = config->three_finger_swipe ? IQS5XX_THREE_FINGER_BURST_SIZE
+                                                   : IQS5XX_POINTER_BURST_SIZE;
+    ret = iqs5xx_read_burst(dev, IQS5XX_GESTURE_EVENTS_0, buf, burst_size);
     if (ret < 0) {
         LOG_ERR("Failed burst read of event registers: %d", ret);
         goto end_comm;
@@ -408,6 +492,15 @@ static void iqs5xx_work_handler(struct k_work *work) {
     rel_y = (int16_t)((buf[7] << 8) | buf[8]);
     abs_x = (uint16_t)((buf[9] << 8) | buf[10]);
     abs_y = (uint16_t)((buf[11] << 8) | buf[12]);
+    finger_x[0] = abs_x;
+    finger_y[0] = abs_y;
+    if (config->three_finger_swipe) {
+        /* Each finger occupies seven bytes: X, Y, strength, and area. */
+        finger_x[1] = (uint16_t)((buf[16] << 8) | buf[17]);
+        finger_y[1] = (uint16_t)((buf[18] << 8) | buf[19]);
+        finger_x[2] = (uint16_t)((buf[23] << 8) | buf[24]);
+        finger_y[2] = (uint16_t)((buf[25] << 8) | buf[26]);
+    }
 
     if (sys_info_0 & IQS5XX_SHOW_RESET) {
         LOG_INF("Device reset detected, sending ACK_RESET");
@@ -415,6 +508,8 @@ static void iqs5xx_work_handler(struct k_work *work) {
         data->tap_drag_active = false;
         data->active_hold = false;
         data->finger_count = 0;
+        data->three_finger_session_active = false;
+        data->three_finger_swipe_triggered = false;
         iqs5xx_reset_low_speed_remainders(data);
         iqs5xx_cancel_edge_motion(data);
         iqs5xx_set_button(data, LEFT_BUTTON_CODE, false);
@@ -442,6 +537,21 @@ static void iqs5xx_work_handler(struct k_work *work) {
     int64_t now = k_uptime_get();
 
     data->finger_count = num_fingers;
+
+    if (iqs5xx_handle_three_finger_swipe(data, num_fingers, finger_x, finger_y)) {
+        data->tap_drag_armed = false;
+        data->tap_drag_active = false;
+        data->active_hold = false;
+        data->scroll_x_acc = 0;
+        data->scroll_y_acc = 0;
+        iqs5xx_reset_low_speed_remainders(data);
+        iqs5xx_cancel_edge_motion(data);
+        k_work_cancel_delayable(&data->button_release_work);
+        for (int i = 0; i < 3; i++) {
+            iqs5xx_set_button(data, INPUT_BTN_0 + i, false);
+        }
+        goto end_comm;
+    }
 
     if (data->tap_drag_armed && now > data->tap_drag_deadline) {
         data->tap_drag_armed = false;
@@ -625,7 +735,7 @@ static int iqs5xx_setup_device(const struct device *dev, bool reset_performed) {
         }
     }
 
-    if (config->edge_motion) {
+    if (config->edge_motion || config->three_finger_swipe) {
         data->x_resolution = config->edge_motion_x_resolution;
         data->y_resolution = config->edge_motion_y_resolution;
 
@@ -633,7 +743,7 @@ static int iqs5xx_setup_device(const struct device *dev, bool reset_performed) {
             ret = iqs5xx_read_reg16_with_retry(dev, IQS5XX_X_RESOLUTION,
                                                &data->x_resolution);
             if (ret < 0) {
-                LOG_WRN("Unable to read X resolution; edge motion disabled: %d", ret);
+                LOG_WRN("Unable to read X resolution; coordinate features disabled: %d", ret);
                 data->x_resolution = 0;
             }
         }
@@ -641,7 +751,7 @@ static int iqs5xx_setup_device(const struct device *dev, bool reset_performed) {
             ret = iqs5xx_read_reg16_with_retry(dev, IQS5XX_Y_RESOLUTION,
                                                &data->y_resolution);
             if (ret < 0) {
-                LOG_WRN("Unable to read Y resolution; edge motion disabled: %d", ret);
+                LOG_WRN("Unable to read Y resolution; coordinate features disabled: %d", ret);
                 data->y_resolution = 0;
             }
         }
@@ -672,6 +782,14 @@ static int iqs5xx_setup_device(const struct device *dev, bool reset_performed) {
     if (ret < 0) {
         LOG_ERR("Failed to configure multi finger gestures: %d", ret);
         return ret;
+    }
+
+    if (config->three_finger_swipe) {
+        ret = iqs5xx_write_reg8(dev, IQS5XX_MAX_MULTITOUCHES, 3);
+        if (ret < 0) {
+            LOG_ERR("Failed to enable three simultaneous touches: %d", ret);
+            return ret;
+        }
     }
 
     // Configure axes.
@@ -868,6 +986,10 @@ static int iqs5xx_init(const struct device *dev) {
         .report_rate_active_ms = DT_INST_PROP_OR(n, report_rate_active_ms, 10),                    \
         .low_speed_gain_percent = DT_INST_PROP_OR(n, low_speed_gain_percent, 100),                 \
         .low_speed_threshold = DT_INST_PROP_OR(n, low_speed_threshold, 6),                         \
+        .three_finger_swipe = DT_INST_PROP(n, three_finger_swipe),                                 \
+        .three_finger_swipe_invert_x = DT_INST_PROP(n, three_finger_swipe_invert_x),               \
+        .three_finger_swipe_threshold_percent =                                                    \
+            DT_INST_PROP_OR(n, three_finger_swipe_threshold_percent, 18),                          \
         .skip_software_reset = DT_INST_PROP(n, skip_software_reset),                               \
         .disable_reati = DT_INST_PROP(n, disable_reati),                                           \
         .edge_motion = DT_INST_PROP(n, edge_motion),                                               \

@@ -105,6 +105,27 @@ properties:
       curve. Faster pointer movement is reported unchanged.
     default: 6
 
+  three-finger-swipe:
+    type: boolean
+    description: |
+      Recognize a horizontal swipe from the centroid of three simultaneous
+      touches. A swipe to the left emits INPUT_BTN_3 and a swipe to the right
+      emits INPUT_BTN_4. The events can be mapped to ZMK behaviors on the
+      central side of a split keyboard.
+
+  three-finger-swipe-invert-x:
+    type: boolean
+    description: |
+      Invert the recognized three-finger swipe direction. Use this when a
+      downstream input processor also inverts normal X movement.
+
+  three-finger-swipe-threshold-percent:
+    type: int
+    description: |
+      Horizontal centroid travel required to trigger a swipe, expressed as a
+      percentage of the configured X resolution. Values are clamped to 1-50.
+    default: 18
+
   skip-software-reset:
     type: boolean
     description: |
