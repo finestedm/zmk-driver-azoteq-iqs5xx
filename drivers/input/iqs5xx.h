@@ -153,6 +153,10 @@ struct iqs5xx_config {
     // Active-mode report rate in ms; 0 = leave chip at default.
     uint16_t report_rate_active_ms;
 
+    // Adaptive gain for small relative pointer deltas.
+    uint16_t low_speed_gain_percent;
+    uint16_t low_speed_threshold;
+
     // Startup and calibration behavior.
     bool skip_software_reset;
     bool disable_reati;
@@ -191,6 +195,8 @@ struct iqs5xx_data {
     int64_t edge_motion_started_at;
     uint16_t x_resolution;
     uint16_t y_resolution;
+    int16_t low_speed_x_remainder;
+    int16_t low_speed_y_remainder;
     // Scroll accumulators.
     int16_t scroll_x_acc;
     int16_t scroll_y_acc;

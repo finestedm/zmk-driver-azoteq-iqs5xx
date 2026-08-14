@@ -168,6 +168,61 @@ static void iqs5xx_set_button(struct iqs5xx_data *data, uint16_t code, bool pres
     }
 }
 
+static void iqs5xx_reset_low_speed_remainders(struct iqs5xx_data *data) {
+    data->low_speed_x_remainder = 0;
+    data->low_speed_y_remainder = 0;
+}
+
+static int16_t iqs5xx_scale_pointer_axis(int16_t delta, uint16_t gain_percent,
+                                         int16_t *remainder) {
+    int32_t numerator = (int32_t)delta * gain_percent + *remainder;
+    int32_t scaled = numerator / 100;
+
+    if (scaled > 32767) {
+        *remainder = 0;
+        return 32767;
+    }
+    if (scaled < -32768) {
+        *remainder = 0;
+        return -32768;
+    }
+
+    *remainder = numerator % 100;
+    return (int16_t)scaled;
+}
+
+static void iqs5xx_apply_low_speed_gain(struct iqs5xx_data *data, int16_t *rel_x,
+                                        int16_t *rel_y) {
+    const struct iqs5xx_config *config = data->dev->config;
+    uint16_t abs_x = *rel_x < 0 ? (uint16_t)(-(int32_t)*rel_x) : (uint16_t)*rel_x;
+    uint16_t abs_y = *rel_y < 0 ? (uint16_t)(-(int32_t)*rel_y) : (uint16_t)*rel_y;
+    uint16_t speed = abs_x > abs_y ? abs_x : abs_y;
+
+    if (config->low_speed_gain_percent <= 100 || config->low_speed_threshold == 0 ||
+        speed == 0 || speed > config->low_speed_threshold) {
+        iqs5xx_reset_low_speed_remainders(data);
+        return;
+    }
+
+    uint16_t gain_percent = config->low_speed_gain_percent;
+    if (config->low_speed_threshold > 1) {
+        gain_percent = 100 +
+                       ((uint32_t)(config->low_speed_gain_percent - 100) *
+                        (config->low_speed_threshold - speed)) /
+                           (config->low_speed_threshold - 1);
+    }
+
+    if (gain_percent <= 100) {
+        iqs5xx_reset_low_speed_remainders(data);
+        return;
+    }
+
+    *rel_x = iqs5xx_scale_pointer_axis(*rel_x, gain_percent,
+                                       &data->low_speed_x_remainder);
+    *rel_y = iqs5xx_scale_pointer_axis(*rel_y, gain_percent,
+                                       &data->low_speed_y_remainder);
+}
+
 static void iqs5xx_cancel_edge_motion(struct iqs5xx_data *data) {
     data->edge_motion_pending = false;
     data->edge_motion_dir_x = 0;
@@ -360,6 +415,7 @@ static void iqs5xx_work_handler(struct k_work *work) {
         data->tap_drag_active = false;
         data->active_hold = false;
         data->finger_count = 0;
+        iqs5xx_reset_low_speed_remainders(data);
         iqs5xx_cancel_edge_motion(data);
         iqs5xx_set_button(data, LEFT_BUTTON_CODE, false);
         iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONTROL_0, IQS5XX_ACK_RESET);
@@ -452,6 +508,7 @@ static void iqs5xx_work_handler(struct k_work *work) {
     }
 
     if (scroll) {
+        iqs5xx_reset_low_speed_remainders(data);
         int16_t scroll_div = 32;
 
         if (rel_x != 0) {
@@ -476,6 +533,7 @@ static void iqs5xx_work_handler(struct k_work *work) {
             }
         }
     } else if (tp_movement) {
+        iqs5xx_apply_low_speed_gain(data, &rel_x, &rel_y);
         if (rel_x != 0 || rel_y != 0) {
             input_report_rel(dev, INPUT_REL_X, rel_x, false, K_FOREVER);
             input_report_rel(dev, INPUT_REL_Y, rel_y, true, K_FOREVER);
@@ -808,6 +866,8 @@ static int iqs5xx_init(const struct device *dev) {
         .stationary_threshold = DT_INST_PROP_OR(n, stationary_threshold, 5),                       \
         .override_filter_settings = DT_INST_PROP(n, override_filter_settings),                     \
         .report_rate_active_ms = DT_INST_PROP_OR(n, report_rate_active_ms, 10),                    \
+        .low_speed_gain_percent = DT_INST_PROP_OR(n, low_speed_gain_percent, 100),                 \
+        .low_speed_threshold = DT_INST_PROP_OR(n, low_speed_threshold, 6),                         \
         .skip_software_reset = DT_INST_PROP(n, skip_software_reset),                               \
         .disable_reati = DT_INST_PROP(n, disable_reati),                                           \
         .edge_motion = DT_INST_PROP(n, edge_motion),                                               \

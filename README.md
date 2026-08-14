@@ -27,6 +27,7 @@ Other IQS5xx modules may work but have not yet been verified in this fork.
 - Optional physical reset, or software reset when no RST pin is wired
 - Automatic active-mode and low-power Re-ATI by default
 - Preservation of factory/NVD filter tuning by default
+- Optional adaptive gain for small pointer movements
 
 ## Add the module to ZMK
 
@@ -81,6 +82,10 @@ a software reset during initialization.
         natural-scroll-x;
         natural-scroll-y;
 
+        /* 2.2x at delta 1, tapering to 1x at delta 6. */
+        low-speed-gain-percent = <220>;
+        low-speed-threshold = <6>;
+
         edge-motion;
         edge-motion-margin-percent = <6>;
         edge-motion-delay-ms = <120>;
@@ -112,6 +117,10 @@ the surface respond temporarily. Set `disable-reati` only when debugging.
 The module's factory/NVD filter settings are preserved by default. To replace
 them explicitly, set `override-filter-settings` and then configure
 `bottom-beta` and `stationary-threshold`.
+
+`low-speed-gain-percent` can compensate for an operating system acceleration
+curve that makes small TPS43 deltas feel disproportionately slow. The gain
+tapers to `1x` at `low-speed-threshold`, so fast movement is left unchanged.
 
 Every available property is documented in
 `dts/bindings/input/azoteq,iqs5xx-common.yaml`.

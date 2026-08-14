@@ -90,6 +90,21 @@ properties:
       IQS572 — going faster risks the chip not finishing its sense cycle in time.
     default: 10
 
+  low-speed-gain-percent:
+    type: int
+    description: |
+      Maximum gain applied to small pointer deltas, in percent. The gain is
+      strongest at a delta magnitude of 1 and tapers linearly to 100 percent at
+      low-speed-threshold. Values at or below 100 disable the adjustment.
+    default: 100
+
+  low-speed-threshold:
+    type: int
+    description: |
+      Largest raw delta magnitude included in the adaptive low-speed gain
+      curve. Faster pointer movement is reported unchanged.
+    default: 6
+
   skip-software-reset:
     type: boolean
     description: |
