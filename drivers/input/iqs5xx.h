@@ -15,6 +15,8 @@
  * to 5-7 ms gives 140-200Hz for smoother tracking under fast motion. */
 #define IQS5XX_REPORT_RATE_ACTIVE 0x057A
 
+#define IQS5XX_X_RESOLUTION 0x066E
+
 #define IQS5XX_END_COMM_WINDOW 0xEEEE
 
 #define IQS5XX_SYSTEM_CONTROL_0 0x0431
@@ -111,6 +113,7 @@
 
 // Axes configuration.
 #define IQS5XX_XY_CONFIG_0 0x0669
+#define IQS5XX_MAX_MULTITOUCHES 0x066A
 #define IQS5XX_FLIP_X BIT(0)
 #define IQS5XX_FLIP_Y BIT(1)
 #define IQS5XX_SWITCH_XY_AXIS BIT(2)
@@ -125,6 +128,9 @@ struct iqs5xx_config {
     bool press_and_hold;
     bool two_finger_tap;
     uint16_t press_and_hold_time;
+    bool three_finger_swipe;
+    bool three_finger_swipe_invert_x;
+    uint8_t three_finger_swipe_threshold_percent;
 
     // Scrolling configuration.
     bool scroll;
@@ -154,6 +160,11 @@ struct iqs5xx_data {
     // Flag to indicate if the button was pressed in a previous cycle.
     uint8_t buttons_pressed;
     bool active_hold;
+    bool three_finger_session_active;
+    bool three_finger_swipe_triggered;
+    uint16_t three_finger_start_x;
+    uint16_t three_finger_start_y;
+    uint16_t x_resolution;
     // Scroll accumulators.
     int16_t scroll_x_acc;
     int16_t scroll_y_acc;

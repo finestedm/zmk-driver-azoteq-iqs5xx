@@ -24,6 +24,7 @@ Feel free to send a pull request if you test with any of the following models:
 - Press and hold: Reported as a continuos left click (allows click and drag).
 - Vertical scroll.
 - Horizontal scroll.
+- Driver-recognized three-finger horizontal swipe.
 
 ## Usage
 
@@ -56,6 +57,8 @@ Feel free to send a pull request if you test with any of the following models:
         press-and-hold;
         press-and-hold-time = <250>;
         two-finger-tap;
+        three-finger-swipe;
+        three-finger-swipe-threshold-percent = <18>;
 
         scroll;
         natural-scroll-y;
@@ -68,4 +71,37 @@ Feel free to send a pull request if you test with any of the following models:
     };
 };
 ```
+
+The IQS5xx gesture engine does not provide a native three-finger swipe. When
+`three-finger-swipe` is enabled, the driver reads the first three absolute
+positions and follows their centroid. It emits `INPUT_BTN_3` for a swipe left
+and `INPUT_BTN_4` for a swipe right, once per contact session. If a downstream
+input processor inverts normal X movement, also set
+`three-finger-swipe-invert-x`.
+
+Map the two private events to operating-system shortcuts on the central ZMK
+input listener. For Windows virtual desktops:
+
+```dts
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/keys.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+
+/ {
+    input_processors {
+        desktop_swipe: desktop_swipe {
+            compatible = "zmk,input-processor-behaviors";
+            #input-processor-cells = <0>;
+            codes = <INPUT_BTN_3 INPUT_BTN_4>;
+            bindings = <&kp LC(LG(RIGHT)) &kp LC(LG(LEFT))>;
+        };
+    };
+};
+
+&trackpad_listener {
+    input-processors = <&desktop_swipe>;
+};
+```
+
+For GNOME, replace the bindings with `&kp LG(PG_DN)` and `&kp LG(PG_UP)`.
 
