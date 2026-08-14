@@ -23,6 +23,26 @@ properties:
   two-finger-tap:
     type: boolean
     description: "Register two finger tap gestures and report them as a right click"
+
+  three-finger-swipe:
+    type: boolean
+    description: |
+      Recognize horizontal movement of three simultaneous touches. A swipe
+      left emits INPUT_BTN_3 and a swipe right emits INPUT_BTN_4 so a central
+      ZMK input processor can map them to operating-system shortcuts.
+
+  three-finger-swipe-invert-x:
+    type: boolean
+    description: |
+      Invert the recognized three-finger swipe direction. Use this when a
+      downstream input processor also inverts normal X movement.
+
+  three-finger-swipe-threshold-percent:
+    type: int
+    description: |
+      Horizontal centroid travel required to trigger a swipe, expressed as a
+      percentage of the configured X resolution. Values are clamped to 1-50.
+    default: 18
   
   scroll:
     type: boolean
