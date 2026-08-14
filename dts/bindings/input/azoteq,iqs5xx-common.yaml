@@ -20,6 +20,15 @@ properties:
     description: "Time in ms (in addition to the tap time) it takes to register a press and hold gesture"
     default: 250
 
+  tap-drag:
+    type: boolean
+    description: "Hold the left button when a second touch follows a one-finger tap"
+
+  tap-drag-timeout-ms:
+    type: int
+    description: "Maximum time between the first tap and the second touch of a tap-drag"
+    default: 300
+
   two-finger-tap:
     type: boolean
     description: "Register two finger tap gestures and report them as a right click"
@@ -51,7 +60,7 @@ properties:
   bottom-beta:
     type: int
     description: |
-      Amount of filtering applied at slow speeds.
+      Amount of filtering applied at slow speeds when override-filter-settings is set.
       0: Most filtering, smoother, but laggier.
       255: Least filtering, least smooth, more responsive.
     default: 5
@@ -59,8 +68,16 @@ properties:
   stationary-threshold:
     type: int
     description: |
-      How far a finger must move (in pixels) to not be considered stationary.
+      How far a finger must move (in pixels) to not be considered stationary when
+      override-filter-settings is set.
     default: 5
+
+  override-filter-settings:
+    type: boolean
+    description: |
+      Override the sensor's NVD filter tuning with bottom-beta,
+      stationary-threshold, IIR, MAV, and ALP count filtering. By default the
+      driver preserves the trackpad module's factory-tuned filter settings.
 
   report-rate-active-ms:
     type: int
@@ -72,3 +89,98 @@ properties:
       chip at whatever it last had. 5ms (200Hz) is the practical floor for the
       IQS572 — going faster risks the chip not finishing its sense cycle in time.
     default: 10
+
+  low-speed-gain-percent:
+    type: int
+    description: |
+      Maximum gain applied to small pointer deltas, in percent. The gain is
+      strongest at a delta magnitude of 1 and tapers linearly to 100 percent at
+      low-speed-threshold. Values at or below 100 disable the adjustment.
+    default: 100
+
+  low-speed-threshold:
+    type: int
+    description: |
+      Largest raw delta magnitude included in the adaptive low-speed gain
+      curve. Faster pointer movement is reported unchanged.
+    default: 6
+
+  three-finger-swipe:
+    type: boolean
+    description: |
+      Recognize a horizontal swipe from the centroid of three simultaneous
+      touches. A swipe to the left emits INPUT_BTN_3 and a swipe to the right
+      emits INPUT_BTN_4. The events can be mapped to ZMK behaviors on the
+      central side of a split keyboard.
+
+  three-finger-swipe-invert-x:
+    type: boolean
+    description: |
+      Invert the recognized three-finger swipe direction. Use this when a
+      downstream input processor also inverts normal X movement.
+
+  three-finger-swipe-threshold-percent:
+    type: int
+    description: |
+      Horizontal centroid travel required to trigger a swipe, expressed as a
+      percentage of the configured X resolution. Values are clamped to 1-50.
+    default: 18
+
+  skip-software-reset:
+    type: boolean
+    description: |
+      Do not issue a software reset when reset-gpios is absent. This is a
+      compatibility fallback for modules whose communication window is not
+      available during host startup.
+
+  disable-reati:
+    type: boolean
+    description: |
+      Disable automatic active-mode and low-power Re-ATI. Re-ATI is enabled by
+      default to recover from an inaccurate calibration after power-up.
+
+  edge-motion:
+    type: boolean
+    description: |
+      Continue cursor motion while one finger is held at an edge during a
+      driver-owned drag. Normal pointer movement is never continued.
+
+  edge-motion-margin-percent:
+    type: int
+    description: "Width of each edge-motion zone as a percentage of the active area"
+    default: 6
+
+  edge-motion-delay-ms:
+    type: int
+    description: "Delay before cursor continuation starts at an edge"
+    default: 120
+
+  edge-motion-interval-ms:
+    type: int
+    description: "Interval between synthetic cursor reports during edge motion"
+    default: 16
+
+  edge-motion-ramp-ms:
+    type: int
+    description: "Time for edge-motion speed to ramp from minimum to maximum"
+    default: 800
+
+  edge-motion-min-step:
+    type: int
+    description: "Initial cursor delta per edge-motion report"
+    default: 1
+
+  edge-motion-max-step:
+    type: int
+    description: "Maximum cursor delta per edge-motion report"
+    default: 8
+
+  edge-motion-x-resolution:
+    type: int
+    description: "Override X resolution used for edge detection; 0 reads it from the sensor"
+    default: 0
+
+  edge-motion-y-resolution:
+    type: int
+    description: "Override Y resolution used for edge detection; 0 reads it from the sensor"
+    default: 0

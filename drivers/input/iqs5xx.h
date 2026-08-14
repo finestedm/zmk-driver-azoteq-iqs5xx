@@ -15,6 +15,9 @@
  * to 5-7 ms gives 140-200Hz for smoother tracking under fast motion. */
 #define IQS5XX_REPORT_RATE_ACTIVE 0x057A
 
+#define IQS5XX_X_RESOLUTION 0x066E
+#define IQS5XX_Y_RESOLUTION 0x0670
+
 #define IQS5XX_END_COMM_WINDOW 0xEEEE
 
 #define IQS5XX_SYSTEM_CONTROL_0 0x0431
@@ -23,6 +26,9 @@
 #define IQS5XX_AUTO_ATI BIT(5)
 #define IQS5XX_ALP_RESEED BIT(4)
 #define IQS5XX_RESEED BIT(3)
+
+#define IQS5XX_SYSTEM_CONTROL_1 0x0432
+#define IQS5XX_RESET BIT(1)
 
 #define IQS5XX_SYSTEM_CONFIG_0 0x058E
 // System Config 0 bits.
@@ -111,9 +117,11 @@
 
 // Axes configuration.
 #define IQS5XX_XY_CONFIG_0 0x0669
+#define IQS5XX_MAX_MULTITOUCHES 0x066A
 #define IQS5XX_FLIP_X BIT(0)
 #define IQS5XX_FLIP_Y BIT(1)
 #define IQS5XX_SWITCH_XY_AXIS BIT(2)
+#define IQS5XX_PALM_REJECT BIT(3)
 
 struct iqs5xx_config {
     struct i2c_dt_spec i2c;
@@ -123,8 +131,10 @@ struct iqs5xx_config {
     // Gesture configuration.
     bool one_finger_tap;
     bool press_and_hold;
+    bool tap_drag;
     bool two_finger_tap;
     uint16_t press_and_hold_time;
+    uint16_t tap_drag_timeout_ms;
 
     // Scrolling configuration.
     bool scroll;
@@ -139,9 +149,34 @@ struct iqs5xx_config {
     // Sensitivity. configuration.
     uint8_t bottom_beta;
     uint8_t stationary_threshold;
+    bool override_filter_settings;
 
     // Active-mode report rate in ms; 0 = leave chip at default.
     uint16_t report_rate_active_ms;
+
+    // Adaptive gain for small relative pointer deltas.
+    uint16_t low_speed_gain_percent;
+    uint16_t low_speed_threshold;
+
+    // Driver-recognized three-finger horizontal swipe.
+    bool three_finger_swipe;
+    bool three_finger_swipe_invert_x;
+    uint8_t three_finger_swipe_threshold_percent;
+
+    // Startup and calibration behavior.
+    bool skip_software_reset;
+    bool disable_reati;
+
+    // Drag-only edge continuation.
+    bool edge_motion;
+    uint8_t edge_motion_margin_percent;
+    uint16_t edge_motion_delay_ms;
+    uint16_t edge_motion_interval_ms;
+    uint16_t edge_motion_ramp_ms;
+    uint8_t edge_motion_min_step;
+    uint8_t edge_motion_max_step;
+    uint16_t edge_motion_x_resolution;
+    uint16_t edge_motion_y_resolution;
 };
 
 struct iqs5xx_data {
@@ -149,11 +184,29 @@ struct iqs5xx_data {
     struct gpio_callback rdy_cb;
     struct k_work work;
     struct k_work_delayable button_release_work;
+    struct k_work_delayable edge_motion_work;
     // TODO: Pack flags into a bitfield to save space.
     bool initialized;
     // Flag to indicate if the button was pressed in a previous cycle.
     uint8_t buttons_pressed;
     bool active_hold;
+    bool tap_drag_armed;
+    bool tap_drag_active;
+    int64_t tap_drag_deadline;
+    uint8_t finger_count;
+
+    bool edge_motion_pending;
+    int8_t edge_motion_dir_x;
+    int8_t edge_motion_dir_y;
+    int64_t edge_motion_started_at;
+    uint16_t x_resolution;
+    uint16_t y_resolution;
+    int16_t low_speed_x_remainder;
+    int16_t low_speed_y_remainder;
+    bool three_finger_session_active;
+    bool three_finger_swipe_triggered;
+    uint16_t three_finger_start_x;
+    uint16_t three_finger_start_y;
     // Scroll accumulators.
     int16_t scroll_x_acc;
     int16_t scroll_y_acc;
