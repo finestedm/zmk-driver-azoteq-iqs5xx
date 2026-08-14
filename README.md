@@ -69,3 +69,30 @@ Feel free to send a pull request if you test with any of the following models:
 };
 ```
 
+## Runtime diagnostics
+
+Temporary hardware diagnostics can be enabled with:
+
+```conf
+CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS=y
+CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS=1000
+CONFIG_INPUT_LOG_LEVEL_INF=y
+```
+
+Use ZMK's `zmk-usb-logging` build snippet to collect the output over USB. The
+driver keeps the normal 9-byte event read unchanged and samples finger 1's
+absolute position at most four times per second while a touch is active.
+
+The periodic `diag` lines report:
+
+- RDY interrupt, work-handler, coalesced-work, and submit-error counters.
+- Successful, failed, and consecutive I2C event reads, including the last
+  error code and recovery messages.
+- Finger count, relative movement, sampled absolute position, touch strength,
+  touch area, and the observed coordinate range.
+- Controller reset, Re-ATI, ATI error, missed-report, too-many-fingers, and
+  palm-detection counters.
+
+Diagnostics increase power consumption and logging changes timing slightly,
+so disable them after the fault has been captured.
+
