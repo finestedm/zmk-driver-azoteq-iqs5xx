@@ -17,4 +17,20 @@ config INPUT_AZOTEQ_IQS5XX_INIT_PRIORITY
       Driver initialization priority for the IQS5xx driver.
       Lower values initialize earlier.
 
+config INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS
+    bool "Enable IQS5xx runtime diagnostics"
+    depends on LOG
+    help
+      Emit a periodic health report with RDY interrupt, work queue, I2C,
+      controller status, finger count, and sampled absolute-coordinate data.
+      This is intended for temporary hardware and connection diagnostics.
+
+config INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS
+    int "IQS5xx diagnostic report interval"
+    default 1000
+    range 250 60000
+    depends on INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS
+    help
+      Interval in milliseconds between periodic IQS5xx health reports.
+
 endif # INPUT_AZOTEQ_IQS5XX

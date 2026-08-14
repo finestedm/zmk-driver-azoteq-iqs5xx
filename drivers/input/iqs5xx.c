@@ -30,6 +30,11 @@ LOG_MODULE_REGISTER(iqs5xx, CONFIG_INPUT_LOG_LEVEL);
 #define IQS5XX_I2C_RETRIES 10
 #define IQS5XX_I2C_RETRY_BACKOFF_US 250
 
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+#define IQS5XX_DIAGNOSTIC_COORDINATE_INTERVAL_MS 250
+#define IQS5XX_DIAGNOSTIC_COORDINATE_SIZE 7
+#endif
+
 static int iqs5xx_i2c_write_with_retry(const struct device *dev,
                                        const uint8_t *buf, size_t len) {
     const struct iqs5xx_config *config = dev->config;
@@ -152,13 +157,173 @@ static void iqs5xx_button_release_work_handler(struct k_work *work) {
     }
 }
 
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+static bool iqs5xx_diagnostic_log_count(uint32_t count) {
+    return count == 1 || (count & (count - 1)) == 0;
+}
+
+static void iqs5xx_record_read_error(struct iqs5xx_data *data, int error) {
+    data->read_error_count++;
+    data->consecutive_read_errors++;
+    data->last_read_error = error;
+
+    if (iqs5xx_diagnostic_log_count(data->consecutive_read_errors)) {
+        LOG_ERR("diag: I2C event read failed err=%d streak=%u total=%u", error,
+                data->consecutive_read_errors, data->read_error_count);
+    }
+}
+
+static void iqs5xx_record_read_success(struct iqs5xx_data *data) {
+    if (data->consecutive_read_errors > 0) {
+        LOG_INF("diag: I2C recovered after %u consecutive failures (last err=%d)",
+                data->consecutive_read_errors, data->last_read_error);
+    }
+
+    data->consecutive_read_errors = 0;
+    data->read_success_count++;
+    data->last_good_read_ms = k_uptime_get_32();
+}
+
+static void iqs5xx_sample_absolute_position(struct iqs5xx_data *data, uint8_t num_fingers,
+                                             uint8_t sys_info_1) {
+    const struct device *dev = data->dev;
+    uint32_t now = k_uptime_get_32();
+
+    if (num_fingers == 0 || (sys_info_1 & (IQS5XX_TOO_MANY_FINGERS | IQS5XX_PALM_DETECT)) ||
+        now - data->last_coordinate_sample_ms < IQS5XX_DIAGNOSTIC_COORDINATE_INTERVAL_MS) {
+        return;
+    }
+
+    data->last_coordinate_sample_ms = now;
+    uint8_t buf[IQS5XX_DIAGNOSTIC_COORDINATE_SIZE];
+    int ret = iqs5xx_read_burst(dev, IQS5XX_ABS_X, buf, sizeof(buf));
+    if (ret < 0) {
+        data->coordinate_read_error_count++;
+        if (iqs5xx_diagnostic_log_count(data->coordinate_read_error_count)) {
+            LOG_WRN("diag: I2C coordinate read failed err=%d total=%u", ret,
+                    data->coordinate_read_error_count);
+        }
+        return;
+    }
+
+    data->coordinate_read_count++;
+    data->last_abs_x = (uint16_t)((buf[0] << 8) | buf[1]);
+    data->last_abs_y = (uint16_t)((buf[2] << 8) | buf[3]);
+    data->last_touch_strength = (uint16_t)((buf[4] << 8) | buf[5]);
+    data->last_touch_area = buf[6];
+
+    if (data->last_abs_x < data->min_abs_x) {
+        data->min_abs_x = data->last_abs_x;
+    }
+    if (data->last_abs_x > data->max_abs_x) {
+        data->max_abs_x = data->last_abs_x;
+    }
+    if (data->last_abs_y < data->min_abs_y) {
+        data->min_abs_y = data->last_abs_y;
+    }
+    if (data->last_abs_y > data->max_abs_y) {
+        data->max_abs_y = data->last_abs_y;
+    }
+}
+
+static void iqs5xx_record_controller_state(struct iqs5xx_data *data, uint8_t sys_info_0,
+                                            uint8_t sys_info_1, uint8_t num_fingers,
+                                            int16_t rel_x, int16_t rel_y) {
+    uint8_t changed_0 = sys_info_0 ^ data->last_sys_info_0;
+    uint8_t changed_1 = sys_info_1 ^ data->last_sys_info_1;
+
+    if (num_fingers != data->last_num_fingers) {
+        LOG_INF("diag: fingers %u -> %u status0=0x%02x status1=0x%02x",
+                (unsigned int)data->last_num_fingers, (unsigned int)num_fingers,
+                (unsigned int)sys_info_0, (unsigned int)sys_info_1);
+    }
+    if (num_fingers > 5) {
+        LOG_ERR("diag: invalid finger count %u", (unsigned int)num_fingers);
+    }
+
+    if (sys_info_0 & IQS5XX_REATI_OCCURRED) {
+        data->reati_count++;
+        if (changed_0 & IQS5XX_REATI_OCCURRED) {
+            LOG_WRN("diag: controller reports Re-ATI");
+        }
+    }
+    if (sys_info_0 & (IQS5XX_ATI_ERROR | IQS5XX_ALP_ATI_ERROR)) {
+        data->ati_error_count++;
+        if (changed_0 & (IQS5XX_ATI_ERROR | IQS5XX_ALP_ATI_ERROR)) {
+            LOG_ERR("diag: controller reports ATI error status0=0x%02x",
+                    (unsigned int)sys_info_0);
+        }
+    }
+    if (sys_info_1 & IQS5XX_RR_MISSED) {
+        data->rr_missed_count++;
+    }
+    if (sys_info_1 & IQS5XX_TOO_MANY_FINGERS) {
+        data->too_many_fingers_count++;
+        if (changed_1 & IQS5XX_TOO_MANY_FINGERS) {
+            LOG_WRN("diag: controller reports TOO_MANY_FINGERS");
+        }
+    }
+    if (sys_info_1 & IQS5XX_PALM_DETECT) {
+        data->palm_detect_count++;
+        if (changed_1 & IQS5XX_PALM_DETECT) {
+            LOG_WRN("diag: controller reports PALM_DETECT");
+        }
+    }
+
+    data->last_num_fingers = num_fingers;
+    data->last_sys_info_0 = sys_info_0;
+    data->last_sys_info_1 = sys_info_1;
+    data->last_rel_x = rel_x;
+    data->last_rel_y = rel_y;
+}
+
+static void iqs5xx_diagnostic_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, diagnostic_work);
+    const struct iqs5xx_config *config = data->dev->config;
+    uint32_t now = k_uptime_get_32();
+    uint32_t event_age = data->last_good_read_ms == 0 ? now : now - data->last_good_read_ms;
+    int rdy = gpio_pin_get_dt(&config->rdy_gpio);
+
+    LOG_INF("diag link: up=%ums rdy=%d irq=%u work=%u coalesced=%u submit_err=%u", now, rdy,
+            (uint32_t)atomic_get(&data->rdy_irq_count), data->work_count,
+            (uint32_t)atomic_get(&data->work_coalesced_count),
+            (uint32_t)atomic_get(&data->work_submit_error_count));
+    LOG_INF("diag i2c: ok=%u err=%u streak=%u last_err=%d coord_ok=%u coord_err=%u age=%ums",
+            data->read_success_count, data->read_error_count, data->consecutive_read_errors,
+            data->last_read_error, data->coordinate_read_count,
+            data->coordinate_read_error_count, event_age);
+    LOG_INF("diag sensor: fingers=%u s0=0x%02x s1=0x%02x rel=(%d,%d)",
+            (unsigned int)data->last_num_fingers, (unsigned int)data->last_sys_info_0,
+            (unsigned int)data->last_sys_info_1, data->last_rel_x, data->last_rel_y);
+    LOG_INF("diag touch: abs=(%u,%u) strength=%u area=%u range=[%u..%u,%u..%u]",
+            (unsigned int)data->last_abs_x, (unsigned int)data->last_abs_y,
+            (unsigned int)data->last_touch_strength, (unsigned int)data->last_touch_area,
+            (unsigned int)data->min_abs_x, (unsigned int)data->max_abs_x,
+            (unsigned int)data->min_abs_y, (unsigned int)data->max_abs_y);
+    LOG_INF("diag flags: reset=%u reati=%u ati_err=%u rr_missed=%u too_many=%u palm=%u",
+            data->reset_count, data->reati_count, data->ati_error_count,
+            data->rr_missed_count, data->too_many_fingers_count, data->palm_detect_count);
+
+    k_work_schedule(&data->diagnostic_work,
+                    K_MSEC(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS));
+}
+#endif
+
 static void iqs5xx_work_handler(struct k_work *work) {
     struct iqs5xx_data *data = CONTAINER_OF(work, struct iqs5xx_data, work);
     const struct device *dev = data->dev;
     const struct iqs5xx_config *config = dev->config;
     uint8_t sys_info_0, sys_info_1, gesture_events_0, gesture_events_1;
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    uint8_t num_fingers;
+#endif
     int16_t rel_x, rel_y;
     int ret;
+
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    data->work_count++;
+#endif
 
     /*
      * Single burst read of all per-event status + relative-coordinate
@@ -187,22 +352,41 @@ static void iqs5xx_work_handler(struct k_work *work) {
     uint8_t buf[9];
     ret = iqs5xx_read_burst(dev, IQS5XX_GESTURE_EVENTS_0, buf, sizeof(buf));
     if (ret < 0) {
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+        iqs5xx_record_read_error(data, ret);
+#else
         LOG_ERR("Failed burst read of event registers: %d", ret);
+#endif
         goto end_comm;
     }
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    iqs5xx_record_read_success(data);
+#endif
     gesture_events_0 = buf[0];
     gesture_events_1 = buf[1];
     sys_info_0 = buf[2];
     sys_info_1 = buf[3];
-    /* buf[4] = NUM_FINGERS — read but not currently consumed. */
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    num_fingers = buf[4];
+#endif
     rel_x = (int16_t)((buf[5] << 8) | buf[6]);
     rel_y = (int16_t)((buf[7] << 8) | buf[8]);
 
     if (sys_info_0 & IQS5XX_SHOW_RESET) {
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+        data->reset_count++;
+        data->last_sys_info_0 = sys_info_0;
+        data->last_sys_info_1 = sys_info_1;
+#endif
         LOG_INF("Device reset detected, sending ACK_RESET");
         iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONTROL_0, IQS5XX_ACK_RESET);
         goto end_comm;
     }
+
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    iqs5xx_record_controller_state(data, sys_info_0, sys_info_1, num_fingers, rel_x, rel_y);
+    iqs5xx_sample_absolute_position(data, num_fingers, sys_info_1);
+#endif
 
     /*
      * RR_MISSED is the chip's own "I had a sample ready but the host
@@ -212,7 +396,9 @@ static void iqs5xx_work_handler(struct k_work *work) {
      * for the I2C+work-queue path or BLE backpressure.
      */
     if (sys_info_1 & IQS5XX_RR_MISSED) {
+#if !defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
         LOG_WRN("Chip reports RR_MISSED — sample dropped");
+#endif
     }
 
     bool tp_movement = (sys_info_1 & IQS5XX_TP_MOVEMENT) != 0;
@@ -308,7 +494,17 @@ static void iqs5xx_rdy_handler(const struct device *port, struct gpio_callback *
                                gpio_port_pins_t pins) {
     struct iqs5xx_data *data = CONTAINER_OF(cb, struct iqs5xx_data, rdy_cb);
 
-    k_work_submit(&data->work);
+    int ret = k_work_submit(&data->work);
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    atomic_inc(&data->rdy_irq_count);
+    if (ret == 0) {
+        atomic_inc(&data->work_coalesced_count);
+    } else if (ret < 0) {
+        atomic_inc(&data->work_submit_error_count);
+    }
+#else
+    (void)ret;
+#endif
 }
 
 static int iqs5xx_setup_device(const struct device *dev) {
@@ -468,6 +664,15 @@ static int iqs5xx_init(const struct device *dev) {
     data->dev = dev;
     k_work_init(&data->work, iqs5xx_work_handler);
     k_work_init_delayable(&data->button_release_work, iqs5xx_button_release_work_handler);
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    k_work_init_delayable(&data->diagnostic_work, iqs5xx_diagnostic_work_handler);
+    data->min_abs_x = UINT16_MAX;
+    data->min_abs_y = UINT16_MAX;
+    LOG_INF("diag enabled: i2c=%s addr=0x%02x rdy=%s pin=%u interval=%ums",
+            config->i2c.bus->name, (unsigned int)config->i2c.addr,
+            config->rdy_gpio.port->name, (unsigned int)config->rdy_gpio.pin,
+            (unsigned int)CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS);
+#endif
 
     // Configure reset GPIO if available.
     if (config->reset_gpio.port) {
@@ -535,6 +740,10 @@ static int iqs5xx_init(const struct device *dev) {
 
     data->initialized = true;
     LOG_INF("IQS5xx trackpad initialized");
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    k_work_schedule(&data->diagnostic_work,
+                    K_MSEC(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS));
+#endif
 
     return 0;
 }
