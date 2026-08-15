@@ -1,1 +1,18 @@
 rsource "drivers/Kconfig"
+
+config INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS
+    bool "IQS5xx runtime diagnostics"
+    depends on INPUT_AZOTEQ_IQS5XX
+    help
+      Log periodic RDY, work queue, I2C, controller status, touch range,
+      reset, calibration, and gesture counters. Enable this only while
+      diagnosing the trackpad because the periodic log traffic costs power
+      and can affect timing.
+
+config INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS
+    int "IQS5xx diagnostic heartbeat interval"
+    depends on INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS
+    default 1000
+    range 250 60000
+    help
+      Interval between IQS5xx diagnostic summaries in milliseconds.

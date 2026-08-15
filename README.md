@@ -3,7 +3,8 @@
 A reusable ZMK input driver for Azoteq IQS5xx trackpads, including the TPS43.
 It is based on the original driver by Mariano Uvalle (AYM1607) and the work by
 AllieCat, with deterministic no-RST startup, tap-drag, and drag-only edge
-motion added here.
+motion added here. This experimental branch also exposes the controller's
+native pinch gesture and opt-in runtime diagnostics.
 
 ## Compatibility
 
@@ -23,12 +24,14 @@ Other IQS5xx modules may work but have not yet been verified in this fork.
 - Press-and-hold drag
 - Double-tap followed by drag
 - Vertical and horizontal scrolling
+- Native two-finger pinch-in and spread-out events
 - Drag-only cursor continuation at the trackpad edge
 - Optional physical reset, or software reset when no RST pin is wired
 - Automatic active-mode and low-power Re-ATI by default
 - Preservation of factory/NVD filter tuning by default
 - Optional adaptive gain for small pointer movements
 - Driver-recognized three-finger horizontal swipe
+- Optional RDY, I2C, controller-state, touch-range, and gesture diagnostics
 
 ## Add the module to ZMK
 
@@ -80,6 +83,7 @@ a software reset during initialization.
         tap-drag-timeout-ms = <300>;
 
         scroll;
+        pinch-zoom;
         natural-scroll-x;
         natural-scroll-y;
 
@@ -126,6 +130,13 @@ them explicitly, set `override-filter-settings` and then configure
 curve that makes small TPS43 deltas feel disproportionately slow. The gain
 tapers to `1x` at `low-speed-threshold`, so fast movement is left unchanged.
 
+The IQS5xx gesture engine recognizes pinch natively. With `pinch-zoom` enabled,
+pinch-in emits `INPUT_BTN_5` and spread-out emits `INPUT_BTN_6`. Set
+`pinch-zoom-invert` if a particular sensor orientation reports the directions
+backwards. The driver deliberately emits neutral input events rather than
+hard-coding keyboard shortcuts, so the central half can select Windows/Linux,
+macOS, or application-specific behavior.
+
 The TPS43/IQS5xx can report up to five simultaneous finger positions, but its
 on-chip gesture engine only recognizes one- and two-finger gestures. When
 `three-finger-swipe` is enabled, this driver reads the first three absolute
@@ -137,8 +148,8 @@ central input listener to map those events to OS shortcuts.
 If normal X movement is inverted later in the input pipeline, set
 `three-finger-swipe-invert-x` so the gesture direction follows the cursor.
 
-For example, the central side can map the two gesture events to Windows
-virtual-desktop shortcuts:
+For example, the central side can map three-finger swipes to Windows virtual
+desktops and pinch events to the common application zoom shortcuts:
 
 ```dts
 #include <behaviors.dtsi>
@@ -147,21 +158,45 @@ virtual-desktop shortcuts:
 
 / {
     input_processors {
-        desktop_swipe: desktop_swipe {
+        trackpad_gestures: trackpad_gestures {
             compatible = "zmk,input-processor-behaviors";
             #input-processor-cells = <0>;
-            codes = <INPUT_BTN_3 INPUT_BTN_4>;
-            bindings = <&kp LC(LG(RIGHT)) &kp LC(LG(LEFT))>;
+            codes = <INPUT_BTN_3 INPUT_BTN_4 INPUT_BTN_5 INPUT_BTN_6>;
+            bindings = <
+                &kp LC(LG(RIGHT))
+                &kp LC(LG(LEFT))
+                &kp LC(MINUS)
+                &kp LC(EQUAL)
+            >;
         };
     };
 };
 
 &trackpad_listener {
-    input-processors = <&desktop_swipe>;
+    input-processors = <&trackpad_gestures>;
 };
 ```
 
 For GNOME, replace the bindings with `&kp LG(PG_DN)` and `&kp LG(PG_UP)`.
+
+## Runtime diagnostics
+
+Enable diagnostics only in a troubleshooting build:
+
+```conf
+CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS=y
+CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS=1000
+CONFIG_INPUT_LOG_LEVEL_INF=y
+```
+
+For a USB-connected ZMK build, also add the `zmk-usb-logging` snippet. Once per
+interval the driver reports RDY interrupt/work counts, coalesced work, I2C
+successes and failures, the age of the last good read, sensor flags, current
+finger count, absolute coordinate range, touch strength/area, resets, Re-ATI,
+ATI errors, missed reports, palm/too-many-finger flags, and zoom counts. I2C
+failure messages are rate-limited to streak lengths 1, 2, 4, 8, and so on to
+avoid turning a bus fault into a log flood. Disable diagnostics after the fault
+has been captured because continuous logging uses power and changes timing.
 
 Every available property is documented in
 `dts/bindings/input/azoteq,iqs5xx-common.yaml`.

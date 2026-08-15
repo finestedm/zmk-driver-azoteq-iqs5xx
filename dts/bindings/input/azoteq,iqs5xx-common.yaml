@@ -37,6 +37,17 @@ properties:
     type: boolean
     description: "Register and report scroll gestures, both vertical and horizontal scroll is supported"
 
+  pinch-zoom:
+    type: boolean
+    description: |
+      Enable the controller's native two-finger pinch gesture. Pinch-in
+      emits INPUT_BTN_5 and spread-out emits INPUT_BTN_6 so the central side
+      of a split keyboard can map them to application zoom shortcuts.
+
+  pinch-zoom-invert:
+    type: boolean
+    description: "Swap the pinch-in and spread-out output events"
+
   natural-scroll-x:
     type: boolean
     description: "Whether content should track finger movement when scrolling on the x axis."
