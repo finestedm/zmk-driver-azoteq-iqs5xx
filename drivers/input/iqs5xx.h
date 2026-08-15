@@ -1,4 +1,5 @@
 #include <zephyr/device.h>
+#include <zephyr/sys/atomic.h>
 
 #define IQS5XX_NUM_FINGERS 0x0011
 #define IQS5XX_REL_X 0x0012          // 2 bytes.
@@ -138,6 +139,8 @@ struct iqs5xx_config {
 
     // Scrolling configuration.
     bool scroll;
+    bool pinch_zoom;
+    bool pinch_zoom_invert;
     bool natural_scroll_x;
     bool natural_scroll_y;
 
@@ -210,4 +213,38 @@ struct iqs5xx_data {
     // Scroll accumulators.
     int16_t scroll_x_acc;
     int16_t scroll_y_acc;
+
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    struct k_work_delayable diagnostic_work;
+    atomic_t rdy_irq_count;
+    atomic_t work_coalesced_count;
+    atomic_t work_submit_error_count;
+    uint32_t work_count;
+    uint32_t read_success_count;
+    uint32_t read_error_count;
+    uint32_t consecutive_read_errors;
+    uint32_t reset_count;
+    uint32_t reati_count;
+    uint32_t ati_error_count;
+    uint32_t rr_missed_count;
+    uint32_t too_many_fingers_count;
+    uint32_t palm_detect_count;
+    uint32_t zoom_in_count;
+    uint32_t zoom_out_count;
+    uint32_t last_good_read_ms;
+    int last_read_error;
+    uint8_t last_num_fingers;
+    uint8_t last_sys_info_0;
+    uint8_t last_sys_info_1;
+    int16_t last_rel_x;
+    int16_t last_rel_y;
+    uint16_t last_abs_x;
+    uint16_t last_abs_y;
+    uint16_t last_touch_strength;
+    uint8_t last_touch_area;
+    uint16_t min_abs_x;
+    uint16_t max_abs_x;
+    uint16_t min_abs_y;
+    uint16_t max_abs_y;
+#endif
 };

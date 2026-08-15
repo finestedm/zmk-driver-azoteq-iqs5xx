@@ -13,6 +13,7 @@
 #include <zephyr/input/input.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/util.h>
 
 #include "iqs5xx.h"
 
@@ -33,6 +34,8 @@ LOG_MODULE_REGISTER(iqs5xx, CONFIG_INPUT_LOG_LEVEL);
 #define IQS5XX_THREE_FINGER_BURST_SIZE 27
 #define IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE INPUT_BTN_3
 #define IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE INPUT_BTN_4
+#define IQS5XX_ZOOM_OUT_CODE INPUT_BTN_5
+#define IQS5XX_ZOOM_IN_CODE INPUT_BTN_6
 
 static int iqs5xx_i2c_write_with_retry(const struct device *dev,
                                        const uint8_t *buf, size_t len) {
@@ -351,6 +354,11 @@ static uint16_t iqs5xx_three_finger_centroid(const uint16_t positions[3]) {
     return ((uint32_t)positions[0] + positions[1] + positions[2]) / 3;
 }
 
+static void iqs5xx_emit_key_pulse(const struct device *dev, uint16_t code) {
+    input_report_key(dev, code, 1, true, K_FOREVER);
+    input_report_key(dev, code, 0, true, K_FOREVER);
+}
+
 static bool iqs5xx_handle_three_finger_swipe(struct iqs5xx_data *data, uint8_t num_fingers,
                                              const uint16_t finger_x[3],
                                              const uint16_t finger_y[3]) {
@@ -415,8 +423,7 @@ static bool iqs5xx_handle_three_finger_swipe(struct iqs5xx_data *data, uint8_t n
 
     uint16_t code = delta_x < 0 ? IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE
                                 : IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE;
-    input_report_key(data->dev, code, 1, true, K_FOREVER);
-    input_report_key(data->dev, code, 0, true, K_FOREVER);
+    iqs5xx_emit_key_pulse(data->dev, code);
     data->three_finger_swipe_triggered = true;
     return true;
 }
@@ -433,6 +440,132 @@ static void iqs5xx_button_release_work_handler(struct k_work *work) {
     }
 }
 
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+static bool iqs5xx_diagnostic_log_count(uint32_t count) {
+    return count == 1 || (count & (count - 1)) == 0;
+}
+
+static void iqs5xx_record_read_error(struct iqs5xx_data *data, int error) {
+    data->read_error_count++;
+    data->consecutive_read_errors++;
+    data->last_read_error = error;
+
+    if (iqs5xx_diagnostic_log_count(data->consecutive_read_errors)) {
+        LOG_ERR("diag: I2C event read failed err=%d streak=%u total=%u", error,
+                (unsigned int)data->consecutive_read_errors,
+                (unsigned int)data->read_error_count);
+    }
+}
+
+static void iqs5xx_record_read_success(struct iqs5xx_data *data) {
+    if (data->consecutive_read_errors > 0) {
+        LOG_INF("diag: I2C recovered after %u consecutive failures (last err=%d)",
+                (unsigned int)data->consecutive_read_errors, data->last_read_error);
+    }
+
+    data->consecutive_read_errors = 0;
+    data->read_success_count++;
+    data->last_good_read_ms = k_uptime_get_32();
+}
+
+static void iqs5xx_record_controller_state(struct iqs5xx_data *data, uint8_t sys_info_0,
+                                             uint8_t sys_info_1, uint8_t num_fingers,
+                                             int16_t rel_x, int16_t rel_y, uint16_t abs_x,
+                                             uint16_t abs_y, uint16_t touch_strength,
+                                             uint8_t touch_area, bool has_touch_details) {
+    uint8_t changed_0 = sys_info_0 ^ data->last_sys_info_0;
+    uint8_t changed_1 = sys_info_1 ^ data->last_sys_info_1;
+
+    if ((changed_0 & IQS5XX_REATI_OCCURRED) && (sys_info_0 & IQS5XX_REATI_OCCURRED)) {
+        data->reati_count++;
+        LOG_WRN("diag: controller reports Re-ATI");
+    }
+    if ((changed_0 & (IQS5XX_ATI_ERROR | IQS5XX_ALP_ATI_ERROR)) &&
+        (sys_info_0 & (IQS5XX_ATI_ERROR | IQS5XX_ALP_ATI_ERROR))) {
+        data->ati_error_count++;
+        LOG_ERR("diag: controller reports ATI error status0=0x%02x",
+                (unsigned int)sys_info_0);
+    }
+    if (sys_info_1 & IQS5XX_RR_MISSED) {
+        data->rr_missed_count++;
+    }
+    if (sys_info_1 & IQS5XX_TOO_MANY_FINGERS) {
+        data->too_many_fingers_count++;
+        if (changed_1 & IQS5XX_TOO_MANY_FINGERS) {
+            LOG_WRN("diag: controller reports TOO_MANY_FINGERS");
+        }
+    }
+    if (sys_info_1 & IQS5XX_PALM_DETECT) {
+        data->palm_detect_count++;
+        if (changed_1 & IQS5XX_PALM_DETECT) {
+            LOG_WRN("diag: controller reports PALM_DETECT");
+        }
+    }
+    if (num_fingers > 5) {
+        LOG_ERR("diag: invalid finger count %u", (unsigned int)num_fingers);
+    }
+
+    data->last_num_fingers = num_fingers;
+    data->last_sys_info_0 = sys_info_0;
+    data->last_sys_info_1 = sys_info_1;
+    data->last_rel_x = rel_x;
+    data->last_rel_y = rel_y;
+
+    if (num_fingers > 0 && !(sys_info_1 & (IQS5XX_TOO_MANY_FINGERS | IQS5XX_PALM_DETECT))) {
+        data->last_abs_x = abs_x;
+        data->last_abs_y = abs_y;
+        if (has_touch_details) {
+            data->last_touch_strength = touch_strength;
+            data->last_touch_area = touch_area;
+        }
+        data->min_abs_x = MIN(data->min_abs_x, abs_x);
+        data->max_abs_x = MAX(data->max_abs_x, abs_x);
+        data->min_abs_y = MIN(data->min_abs_y, abs_y);
+        data->max_abs_y = MAX(data->max_abs_y, abs_y);
+    }
+}
+
+static void iqs5xx_diagnostic_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, diagnostic_work);
+    const struct iqs5xx_config *config = data->dev->config;
+    uint32_t now = k_uptime_get_32();
+    uint32_t event_age = data->last_good_read_ms == 0 ? now : now - data->last_good_read_ms;
+    uint16_t min_x = data->min_abs_x == UINT16_MAX ? 0 : data->min_abs_x;
+    uint16_t min_y = data->min_abs_y == UINT16_MAX ? 0 : data->min_abs_y;
+    int rdy = gpio_pin_get_dt(&config->rdy_gpio);
+
+    LOG_INF("diag link: up=%ums rdy=%d irq=%u work=%u coalesced=%u submit_err=%u",
+            (unsigned int)now, rdy,
+            (uint32_t)atomic_get(&data->rdy_irq_count), data->work_count,
+            (uint32_t)atomic_get(&data->work_coalesced_count),
+            (uint32_t)atomic_get(&data->work_submit_error_count));
+    LOG_INF("diag i2c: ok=%u err=%u streak=%u last_err=%d age=%ums",
+            (unsigned int)data->read_success_count, (unsigned int)data->read_error_count,
+            (unsigned int)data->consecutive_read_errors, data->last_read_error,
+            (unsigned int)event_age);
+    LOG_INF("diag sensor: fingers=%u s0=0x%02x s1=0x%02x rel=(%d,%d)",
+            (unsigned int)data->last_num_fingers, (unsigned int)data->last_sys_info_0,
+            (unsigned int)data->last_sys_info_1,
+            data->last_rel_x, data->last_rel_y);
+    LOG_INF("diag touch: abs=(%u,%u) strength=%u area=%u range=[%u..%u,%u..%u]",
+            (unsigned int)data->last_abs_x, (unsigned int)data->last_abs_y,
+            (unsigned int)data->last_touch_strength, (unsigned int)data->last_touch_area,
+            (unsigned int)min_x, (unsigned int)data->max_abs_x, (unsigned int)min_y,
+            (unsigned int)data->max_abs_y);
+    LOG_INF("diag flags: reset=%u reati=%u ati_err=%u rr_missed=%u too_many=%u palm=%u "
+            "zoom_in=%u zoom_out=%u",
+            (unsigned int)data->reset_count, (unsigned int)data->reati_count,
+            (unsigned int)data->ati_error_count, (unsigned int)data->rr_missed_count,
+            (unsigned int)data->too_many_fingers_count,
+            (unsigned int)data->palm_detect_count, (unsigned int)data->zoom_in_count,
+            (unsigned int)data->zoom_out_count);
+
+    k_work_schedule(&data->diagnostic_work,
+                    K_MSEC(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS));
+}
+#endif
+
 static void iqs5xx_work_handler(struct k_work *work) {
     struct iqs5xx_data *data = CONTAINER_OF(work, struct iqs5xx_data, work);
     const struct device *dev = data->dev;
@@ -441,9 +574,15 @@ static void iqs5xx_work_handler(struct k_work *work) {
     uint8_t num_fingers;
     int16_t rel_x, rel_y;
     uint16_t abs_x, abs_y;
+    uint16_t touch_strength = 0;
+    uint8_t touch_area = 0;
     uint16_t finger_x[3] = {0};
     uint16_t finger_y[3] = {0};
     int ret;
+
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    data->work_count++;
+#endif
 
     /*
      * Single burst read of all per-event status plus relative and absolute
@@ -480,9 +619,16 @@ static void iqs5xx_work_handler(struct k_work *work) {
                                                    : IQS5XX_POINTER_BURST_SIZE;
     ret = iqs5xx_read_burst(dev, IQS5XX_GESTURE_EVENTS_0, buf, burst_size);
     if (ret < 0) {
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+        iqs5xx_record_read_error(data, ret);
+#else
         LOG_ERR("Failed burst read of event registers: %d", ret);
+#endif
         goto end_comm;
     }
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    iqs5xx_record_read_success(data);
+#endif
     gesture_events_0 = buf[0];
     gesture_events_1 = buf[1];
     sys_info_0 = buf[2];
@@ -492,6 +638,10 @@ static void iqs5xx_work_handler(struct k_work *work) {
     rel_y = (int16_t)((buf[7] << 8) | buf[8]);
     abs_x = (uint16_t)((buf[9] << 8) | buf[10]);
     abs_y = (uint16_t)((buf[11] << 8) | buf[12]);
+    if (burst_size >= 16) {
+        touch_strength = (uint16_t)((buf[13] << 8) | buf[14]);
+        touch_area = buf[15];
+    }
     finger_x[0] = abs_x;
     finger_y[0] = abs_y;
     if (config->three_finger_swipe) {
@@ -503,6 +653,11 @@ static void iqs5xx_work_handler(struct k_work *work) {
     }
 
     if (sys_info_0 & IQS5XX_SHOW_RESET) {
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+        data->reset_count++;
+        data->last_sys_info_0 = sys_info_0;
+        data->last_sys_info_1 = sys_info_1;
+#endif
         LOG_INF("Device reset detected, sending ACK_RESET");
         data->tap_drag_armed = false;
         data->tap_drag_active = false;
@@ -517,6 +672,11 @@ static void iqs5xx_work_handler(struct k_work *work) {
         goto end_comm;
     }
 
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    iqs5xx_record_controller_state(data, sys_info_0, sys_info_1, num_fingers, rel_x, rel_y,
+                                    abs_x, abs_y, touch_strength, touch_area, burst_size >= 16);
+#endif
+
     /*
      * RR_MISSED is the chip's own "I had a sample ready but the host
      * didn't read in time" indicator. Log when it fires so we can see if
@@ -525,11 +685,14 @@ static void iqs5xx_work_handler(struct k_work *work) {
      * for the I2C+work-queue path or BLE backpressure.
      */
     if (sys_info_1 & IQS5XX_RR_MISSED) {
+#if !defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
         LOG_WRN("Chip reports RR_MISSED — sample dropped");
+#endif
     }
 
     bool tp_movement = (sys_info_1 & IQS5XX_TP_MOVEMENT) != 0;
     bool scroll = (gesture_events_1 & IQS5XX_SCROLL) != 0;
+    bool zoom = config->pinch_zoom && (gesture_events_1 & IQS5XX_ZOOM);
     uint8_t previous_finger_count = data->finger_count;
     bool finger_down = previous_finger_count == 0 && num_fingers == 1;
     bool finger_up = previous_finger_count > 0 && num_fingers == 0;
@@ -557,7 +720,7 @@ static void iqs5xx_work_handler(struct k_work *work) {
         data->tap_drag_armed = false;
     }
 
-    if (data->tap_drag_active && (finger_up || num_fingers != 1 || scroll)) {
+    if (data->tap_drag_active && (finger_up || num_fingers != 1 || scroll || zoom)) {
         data->tap_drag_active = false;
         ended_tap_drag = true;
         iqs5xx_cancel_edge_motion(data);
@@ -578,12 +741,12 @@ static void iqs5xx_work_handler(struct k_work *work) {
         data->tap_drag_active = true;
     }
 
-    if (!scroll) {
+    if (!scroll || zoom) {
         data->scroll_x_acc = 0;
         data->scroll_y_acc = 0;
     }
 
-    bool hold_became_active = (gesture_events_0 & IQS5XX_PRESS_AND_HOLD) &&
+    bool hold_became_active = !zoom && (gesture_events_0 & IQS5XX_PRESS_AND_HOLD) &&
                               !data->active_hold && !data->tap_drag_active;
     bool hold_released = !(gesture_events_0 & IQS5XX_PRESS_AND_HOLD) && data->active_hold;
 
@@ -610,14 +773,33 @@ static void iqs5xx_work_handler(struct k_work *work) {
             data->tap_drag_armed = true;
             data->tap_drag_deadline = now + config->tap_drag_timeout_ms;
         }
-    } else if (gesture_events_1 & IQS5XX_TWO_FINGER_TAP) {
+    } else if (!zoom && (gesture_events_1 & IQS5XX_TWO_FINGER_TAP)) {
         data->tap_drag_armed = false;
         k_work_cancel_delayable(&data->button_release_work);
         iqs5xx_set_button(data, RIGHT_BUTTON_CODE, true);
         k_work_schedule(&data->button_release_work, K_MSEC(100));
     }
 
-    if (scroll) {
+    if (zoom) {
+        iqs5xx_reset_low_speed_remainders(data);
+        data->scroll_x_acc = 0;
+        data->scroll_y_acc = 0;
+
+        if (rel_x != 0) {
+            bool zoom_in = rel_x > 0;
+            if (config->pinch_zoom_invert) {
+                zoom_in = !zoom_in;
+            }
+            iqs5xx_emit_key_pulse(dev, zoom_in ? IQS5XX_ZOOM_IN_CODE : IQS5XX_ZOOM_OUT_CODE);
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+            if (zoom_in) {
+                data->zoom_in_count++;
+            } else {
+                data->zoom_out_count++;
+            }
+#endif
+        }
+    } else if (scroll) {
         iqs5xx_reset_low_speed_remainders(data);
         int16_t scroll_div = 32;
 
@@ -661,7 +843,17 @@ static void iqs5xx_rdy_handler(const struct device *port, struct gpio_callback *
                                gpio_port_pins_t pins) {
     struct iqs5xx_data *data = CONTAINER_OF(cb, struct iqs5xx_data, rdy_cb);
 
-    k_work_submit(&data->work);
+    int ret = k_work_submit(&data->work);
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    atomic_inc(&data->rdy_irq_count);
+    if (ret == 0) {
+        atomic_inc(&data->work_coalesced_count);
+    } else if (ret < 0) {
+        atomic_inc(&data->work_submit_error_count);
+    }
+#else
+    (void)ret;
+#endif
 }
 
 static int iqs5xx_setup_device(const struct device *dev, bool reset_performed) {
@@ -777,6 +969,7 @@ static int iqs5xx_setup_device(const struct device *dev, bool reset_performed) {
     uint8_t two_finger_gestures = 0;
     two_finger_gestures |= config->two_finger_tap ? IQS5XX_TWO_FINGER_TAP : 0;
     two_finger_gestures |= config->scroll ? IQS5XX_SCROLL : 0;
+    two_finger_gestures |= config->pinch_zoom ? IQS5XX_ZOOM : 0;
     // Configure multi finger gestures.
     ret = iqs5xx_write_reg8(dev, IQS5XX_MULTI_FINGER_GESTURES_CONF, two_finger_gestures);
     if (ret < 0) {
@@ -870,6 +1063,15 @@ static int iqs5xx_init(const struct device *dev) {
     k_work_init(&data->work, iqs5xx_work_handler);
     k_work_init_delayable(&data->button_release_work, iqs5xx_button_release_work_handler);
     k_work_init_delayable(&data->edge_motion_work, iqs5xx_edge_motion_work_handler);
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    k_work_init_delayable(&data->diagnostic_work, iqs5xx_diagnostic_work_handler);
+    data->min_abs_x = UINT16_MAX;
+    data->min_abs_y = UINT16_MAX;
+    LOG_INF("diag enabled: i2c=%s addr=0x%02x rdy=%s pin=%u interval=%ums",
+            config->i2c.bus->name, (unsigned int)config->i2c.addr,
+            config->rdy_gpio.port->name, (unsigned int)config->rdy_gpio.pin,
+            (unsigned int)CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS);
+#endif
 
     /* Configure RDY before reset or setup so the communication window can be
      * observed without enabling interrupts yet. */
@@ -957,6 +1159,10 @@ static int iqs5xx_init(const struct device *dev) {
 
     data->initialized = true;
     LOG_INF("IQS5xx trackpad initialized");
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    k_work_schedule(&data->diagnostic_work,
+                    K_MSEC(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTIC_INTERVAL_MS));
+#endif
 
     return 0;
 }
@@ -973,6 +1179,8 @@ static int iqs5xx_init(const struct device *dev) {
         .tap_drag = DT_INST_PROP(n, tap_drag),                                                     \
         .two_finger_tap = DT_INST_PROP(n, two_finger_tap),                                         \
         .scroll = DT_INST_PROP(n, scroll),                                                         \
+        .pinch_zoom = DT_INST_PROP(n, pinch_zoom),                                                 \
+        .pinch_zoom_invert = DT_INST_PROP(n, pinch_zoom_invert),                                   \
         .natural_scroll_x = DT_INST_PROP(n, natural_scroll_x),                                     \
         .natural_scroll_y = DT_INST_PROP(n, natural_scroll_y),                                     \
         .press_and_hold_time = DT_INST_PROP_OR(n, press_and_hold_time, 250),                       \
