@@ -24,7 +24,7 @@ Feel free to send a pull request if you test with any of the following models:
 - Press and hold: Reported as a continuos left click (allows click and drag).
 - Vertical scroll.
 - Horizontal scroll.
-- Driver-recognized three-finger horizontal swipe.
+- Driver-recognized four-direction three-finger swipe.
 
 ## Usage
 
@@ -58,6 +58,7 @@ Feel free to send a pull request if you test with any of the following models:
         press-and-hold-time = <250>;
         two-finger-tap;
         three-finger-swipe;
+        three-finger-swipe-invert-y;
         three-finger-swipe-threshold-percent = <18>;
 
         scroll;
@@ -75,12 +76,14 @@ Feel free to send a pull request if you test with any of the following models:
 The IQS5xx gesture engine does not provide a native three-finger swipe. When
 `three-finger-swipe` is enabled, the driver reads the first three absolute
 positions and follows their centroid. It emits `INPUT_BTN_3` for a swipe left
-and `INPUT_BTN_4` for a swipe right, once per contact session. If a downstream
-input processor inverts normal X movement, also set
-`three-finger-swipe-invert-x`.
+and `INPUT_BTN_4` for a swipe right, `INPUT_BTN_5` for up, and `INPUT_BTN_6`
+for down, once per contact session. If a downstream input processor inverts
+normal movement, also set `three-finger-swipe-invert-x` and/or
+`three-finger-swipe-invert-y` for the affected axes.
 
-Map the two private events to operating-system shortcuts on the central ZMK
-input listener. For Windows virtual desktops:
+Map the four private events to operating-system shortcuts on the central ZMK
+input listener. This Windows example switches virtual desktops horizontally,
+opens Task View on swipe up, and shows the desktop on swipe down:
 
 ```dts
 #include <behaviors.dtsi>
@@ -92,8 +95,13 @@ input listener. For Windows virtual desktops:
         desktop_swipe: desktop_swipe {
             compatible = "zmk,input-processor-behaviors";
             #input-processor-cells = <0>;
-            codes = <INPUT_BTN_3 INPUT_BTN_4>;
-            bindings = <&kp LC(LG(RIGHT)) &kp LC(LG(LEFT))>;
+            codes = <INPUT_BTN_3 INPUT_BTN_4 INPUT_BTN_5 INPUT_BTN_6>;
+            bindings = <
+                &kp LC(LG(RIGHT))
+                &kp LC(LG(LEFT))
+                &kp LG(TAB)
+                &kp LG(D)
+            >;
         };
     };
 };
