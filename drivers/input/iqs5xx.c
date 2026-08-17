@@ -33,6 +33,8 @@ LOG_MODULE_REGISTER(iqs5xx, CONFIG_INPUT_LOG_LEVEL);
 #define IQS5XX_THREE_FINGER_BURST_SIZE 27
 #define IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE INPUT_BTN_3
 #define IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE INPUT_BTN_4
+#define IQS5XX_THREE_FINGER_SWIPE_UP_CODE INPUT_BTN_5
+#define IQS5XX_THREE_FINGER_SWIPE_DOWN_CODE INPUT_BTN_6
 
 static int iqs5xx_i2c_write_with_retry(const struct device *dev,
                                        const uint8_t *buf, size_t len) {
@@ -194,7 +196,7 @@ static bool iqs5xx_handle_three_finger_swipe(struct iqs5xx_data *data, uint8_t n
             return true;
         }
     } else {
-        if (num_fingers != 3 || data->x_resolution == 0) {
+        if (num_fingers != 3 || data->x_resolution == 0 || data->y_resolution == 0) {
             return false;
         }
 
@@ -216,6 +218,9 @@ static bool iqs5xx_handle_three_finger_swipe(struct iqs5xx_data *data, uint8_t n
     if (config->three_finger_swipe_invert_x) {
         delta_x = -delta_x;
     }
+    if (config->three_finger_swipe_invert_y) {
+        delta_y = -delta_y;
+    }
 
     uint32_t abs_delta_x = delta_x < 0 ? (uint32_t)-delta_x : (uint32_t)delta_x;
     uint32_t abs_delta_y = delta_y < 0 ? (uint32_t)-delta_y : (uint32_t)delta_y;
@@ -226,19 +231,31 @@ static bool iqs5xx_handle_three_finger_swipe(struct iqs5xx_data *data, uint8_t n
         threshold_percent = 50;
     }
 
-    uint16_t threshold = ((uint32_t)data->x_resolution * threshold_percent) / 100;
-    if (threshold == 0) {
-        threshold = 1;
+    uint16_t threshold_x = ((uint32_t)data->x_resolution * threshold_percent) / 100;
+    uint16_t threshold_y = ((uint32_t)data->y_resolution * threshold_percent) / 100;
+    if (threshold_x == 0) {
+        threshold_x = 1;
+    }
+    if (threshold_y == 0) {
+        threshold_y = 1;
     }
 
-    /* Require clearly horizontal movement so finger placement or a mostly
-     * vertical gesture cannot switch desktops accidentally. */
-    if (abs_delta_x < threshold || abs_delta_x * 2 < abs_delta_y * 3) {
+    /* Select one clearly dominant axis. Diagonal or short movement stays in
+     * the same contact session without emitting an ambiguous gesture. */
+    bool horizontal = abs_delta_x >= threshold_x && abs_delta_x * 2 >= abs_delta_y * 3;
+    bool vertical = abs_delta_y >= threshold_y && abs_delta_y * 2 >= abs_delta_x * 3;
+    if (!horizontal && !vertical) {
         return true;
     }
 
-    uint16_t code = delta_x < 0 ? IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE
-                                : IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE;
+    uint16_t code;
+    if (horizontal) {
+        code = delta_x < 0 ? IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE
+                           : IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE;
+    } else {
+        code = delta_y < 0 ? IQS5XX_THREE_FINGER_SWIPE_UP_CODE
+                           : IQS5XX_THREE_FINGER_SWIPE_DOWN_CODE;
+    }
     input_report_key(data->dev, code, 1, true, K_FOREVER);
     input_report_key(data->dev, code, 0, true, K_FOREVER);
     data->three_finger_swipe_triggered = true;
@@ -551,6 +568,12 @@ static int iqs5xx_setup_device(const struct device *dev) {
             return ret;
         }
 
+        ret = iqs5xx_read_reg16(dev, IQS5XX_Y_RESOLUTION, &data->y_resolution);
+        if (ret < 0) {
+            LOG_ERR("Failed to read Y resolution for three-finger swipe: %d", ret);
+            return ret;
+        }
+
         ret = iqs5xx_write_reg8(dev, IQS5XX_MAX_MULTITOUCHES, 3);
         if (ret < 0) {
             LOG_ERR("Failed to enable three simultaneous touches: %d", ret);
@@ -682,6 +705,7 @@ static int iqs5xx_init(const struct device *dev) {
         .two_finger_tap = DT_INST_PROP(n, two_finger_tap),                                         \
         .three_finger_swipe = DT_INST_PROP(n, three_finger_swipe),                                 \
         .three_finger_swipe_invert_x = DT_INST_PROP(n, three_finger_swipe_invert_x),               \
+        .three_finger_swipe_invert_y = DT_INST_PROP(n, three_finger_swipe_invert_y),               \
         .three_finger_swipe_threshold_percent =                                                    \
             DT_INST_PROP_OR(n, three_finger_swipe_threshold_percent, 18),                          \
         .scroll = DT_INST_PROP(n, scroll),                                                         \

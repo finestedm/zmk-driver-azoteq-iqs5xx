@@ -16,6 +16,7 @@
 #define IQS5XX_REPORT_RATE_ACTIVE 0x057A
 
 #define IQS5XX_X_RESOLUTION 0x066E
+#define IQS5XX_Y_RESOLUTION 0x0670
 
 #define IQS5XX_END_COMM_WINDOW 0xEEEE
 
@@ -130,6 +131,7 @@ struct iqs5xx_config {
     uint16_t press_and_hold_time;
     bool three_finger_swipe;
     bool three_finger_swipe_invert_x;
+    bool three_finger_swipe_invert_y;
     uint8_t three_finger_swipe_threshold_percent;
 
     // Scrolling configuration.
@@ -165,6 +167,7 @@ struct iqs5xx_data {
     uint16_t three_finger_start_x;
     uint16_t three_finger_start_y;
     uint16_t x_resolution;
+    uint16_t y_resolution;
     // Scroll accumulators.
     int16_t scroll_x_acc;
     int16_t scroll_y_acc;
