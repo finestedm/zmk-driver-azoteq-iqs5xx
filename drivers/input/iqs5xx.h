@@ -115,6 +115,7 @@
 // Axes configuration.
 #define IQS5XX_XY_CONFIG_0 0x0669
 #define IQS5XX_MAX_MULTITOUCHES 0x066A
+#define IQS5XX_FINGER_SPLIT_AGGRESSION 0x066B
 #define IQS5XX_FLIP_X BIT(0)
 #define IQS5XX_FLIP_Y BIT(1)
 #define IQS5XX_SWITCH_XY_AXIS BIT(2)
@@ -168,6 +169,11 @@ struct iqs5xx_data {
     uint16_t three_finger_start_y;
     uint16_t x_resolution;
     uint16_t y_resolution;
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    uint32_t diagnostic_last_touch_log_ms;
+    uint8_t diagnostic_last_num_fingers;
+    uint8_t diagnostic_last_status_flags;
+#endif
     // Scroll accumulators.
     int16_t scroll_x_acc;
     int16_t scroll_y_acc;

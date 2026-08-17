@@ -17,4 +17,13 @@ config INPUT_AZOTEQ_IQS5XX_INIT_PRIORITY
       Driver initialization priority for the IQS5xx driver.
       Lower values initialize earlier.
 
+config INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS
+    bool "Enable IQS5xx contact diagnostics"
+    depends on LOG
+    help
+      Log the configured multitouch limit and finger-splitting value at
+      startup, then log controller finger-count transitions and low-rate
+      coordinate samples while the trackpad is touched. Intended only for
+      diagnosing contact-count problems.
+
 endif # INPUT_AZOTEQ_IQS5XX

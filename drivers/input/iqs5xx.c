@@ -35,6 +35,7 @@ LOG_MODULE_REGISTER(iqs5xx, CONFIG_INPUT_LOG_LEVEL);
 #define IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE INPUT_BTN_4
 #define IQS5XX_THREE_FINGER_SWIPE_UP_CODE INPUT_BTN_5
 #define IQS5XX_THREE_FINGER_SWIPE_DOWN_CODE INPUT_BTN_6
+#define IQS5XX_DIAGNOSTIC_TOUCH_INTERVAL_MS 500
 
 static int iqs5xx_i2c_write_with_retry(const struct device *dev,
                                        const uint8_t *buf, size_t len) {
@@ -95,6 +96,14 @@ static int iqs5xx_read_reg8(const struct device *dev, uint16_t reg, uint8_t *val
 
     return i2c_write_read_dt(&config->i2c, reg_buf, sizeof(reg_buf), val, 1);
 }
+
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+static int iqs5xx_read_reg8_with_retry(const struct device *dev, uint16_t reg, uint8_t *val) {
+    uint8_t reg_buf[2] = {reg >> 8, reg & 0xFF};
+
+    return iqs5xx_i2c_write_read_with_retry(dev, reg_buf, sizeof(reg_buf), val, 1);
+}
+#endif
 
 /*
  * Burst read N bytes starting at `reg`. The IQS5xx auto-increments the
@@ -262,6 +271,41 @@ static bool iqs5xx_handle_three_finger_swipe(struct iqs5xx_data *data, uint8_t n
     return true;
 }
 
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+static void iqs5xx_log_contact_diagnostics(struct iqs5xx_data *data, uint8_t num_fingers,
+                                           uint8_t sys_info_1, uint8_t gesture_events_1,
+                                           int16_t rel_x, int16_t rel_y,
+                                           const uint16_t finger_x[3],
+                                           const uint16_t finger_y[3]) {
+    uint8_t status_flags = sys_info_1 & (IQS5XX_TOO_MANY_FINGERS | IQS5XX_PALM_DETECT);
+    bool state_changed = num_fingers != data->diagnostic_last_num_fingers ||
+                         status_flags != data->diagnostic_last_status_flags;
+    uint32_t now = k_uptime_get_32();
+
+    if (state_changed) {
+        LOG_INF("diag contacts: fingers=%u too_many=%u palm=%u movement=%u scroll=%u",
+                (unsigned int)num_fingers,
+                (unsigned int)((sys_info_1 & IQS5XX_TOO_MANY_FINGERS) != 0),
+                (unsigned int)((sys_info_1 & IQS5XX_PALM_DETECT) != 0),
+                (unsigned int)((sys_info_1 & IQS5XX_TP_MOVEMENT) != 0),
+                (unsigned int)((gesture_events_1 & IQS5XX_SCROLL) != 0));
+        data->diagnostic_last_num_fingers = num_fingers;
+        data->diagnostic_last_status_flags = status_flags;
+    }
+
+    if (num_fingers > 0 &&
+        (state_changed || now - data->diagnostic_last_touch_log_ms >=
+                              IQS5XX_DIAGNOSTIC_TOUCH_INTERVAL_MS)) {
+        LOG_INF("diag sample: fingers=%u rel=(%d,%d) f1=(%u,%u) f2=(%u,%u) f3=(%u,%u)",
+                (unsigned int)num_fingers, rel_x, rel_y,
+                (unsigned int)finger_x[0], (unsigned int)finger_y[0],
+                (unsigned int)finger_x[1], (unsigned int)finger_y[1],
+                (unsigned int)finger_x[2], (unsigned int)finger_y[2]);
+        data->diagnostic_last_touch_log_ms = now;
+    }
+}
+#endif
+
 static void iqs5xx_work_handler(struct k_work *work) {
     struct iqs5xx_data *data = CONTAINER_OF(work, struct iqs5xx_data, work);
     const struct device *dev = data->dev;
@@ -329,6 +373,11 @@ static void iqs5xx_work_handler(struct k_work *work) {
         iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONTROL_0, IQS5XX_ACK_RESET);
         goto end_comm;
     }
+
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    iqs5xx_log_contact_diagnostics(data, num_fingers, sys_info_1, gesture_events_1,
+                                   rel_x, rel_y, finger_x, finger_y);
+#endif
 
     /*
      * RR_MISSED is the chip's own "I had a sample ready but the host
@@ -599,6 +648,32 @@ static int iqs5xx_setup_device(const struct device *dev) {
         return ret;
     }
 
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    uint8_t max_multitouches;
+    uint8_t finger_split_aggression;
+    int max_multitouches_ret =
+        iqs5xx_read_reg8_with_retry(dev, IQS5XX_MAX_MULTITOUCHES, &max_multitouches);
+    int finger_split_ret = iqs5xx_read_reg8_with_retry(
+        dev, IQS5XX_FINGER_SPLIT_AGGRESSION, &finger_split_aggression);
+
+    if (max_multitouches_ret < 0) {
+        LOG_ERR("diag config: failed to read max multitouches: %d", max_multitouches_ret);
+    } else {
+        LOG_INF("diag config: max_multitouches=%u expected=3",
+                (unsigned int)max_multitouches);
+        if (max_multitouches != 3) {
+            LOG_ERR("diag config: controller did not retain max_multitouches=3");
+        }
+    }
+
+    if (finger_split_ret < 0) {
+        LOG_ERR("diag config: failed to read finger split aggression: %d", finger_split_ret);
+    } else {
+        LOG_INF("diag config: finger_split_aggression=%u",
+                (unsigned int)finger_split_aggression);
+    }
+#endif
+
     // End communication window.
     ret = iqs5xx_end_comm_window(dev);
     if (ret < 0) {
@@ -622,6 +697,10 @@ static int iqs5xx_init(const struct device *dev) {
     data->dev = dev;
     k_work_init(&data->work, iqs5xx_work_handler);
     k_work_init_delayable(&data->button_release_work, iqs5xx_button_release_work_handler);
+#if defined(CONFIG_INPUT_AZOTEQ_IQS5XX_DIAGNOSTICS)
+    data->diagnostic_last_num_fingers = UINT8_MAX;
+    data->diagnostic_last_status_flags = UINT8_MAX;
+#endif
 
     // Configure reset GPIO if available.
     if (config->reset_gpio.port) {
