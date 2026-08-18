@@ -141,6 +141,49 @@ static int iqs5xx_end_comm_window(const struct device *dev) {
     return i2c_write_dt(&config->i2c, buf, sizeof(buf));
 }
 
+static int iqs5xx_configure_low_power(const struct device *dev) {
+    const struct iqs5xx_config *config = dev->config;
+    int ret;
+
+    if (!config->low_power) {
+        return 0;
+    }
+
+    ret = iqs5xx_write_reg16(dev, IQS5XX_REPORT_RATE_LP1,
+                             config->low_power_lp1_report_rate_ms);
+    if (ret < 0) {
+        LOG_ERR("Failed to set LP1 report rate: %d", ret);
+        return ret;
+    }
+
+    ret = iqs5xx_write_reg16(dev, IQS5XX_REPORT_RATE_LP2,
+                             config->low_power_lp2_report_rate_ms);
+    if (ret < 0) {
+        LOG_ERR("Failed to set LP2 report rate: %d", ret);
+        return ret;
+    }
+
+    ret = iqs5xx_write_reg8(dev, IQS5XX_TIMEOUT_IDLE,
+                            config->low_power_idle_timeout_s);
+    if (ret < 0) {
+        LOG_ERR("Failed to set idle-to-LP1 timeout: %d", ret);
+        return ret;
+    }
+
+    /* The controller stores this timeout in 20-second units. Zero in the
+     * devicetree means that LP2 is disabled; register value 255 means never. */
+    uint16_t lp1_timeout_units = config->low_power_lp1_timeout_s == 0
+                                     ? 255
+                                     : MIN(DIV_ROUND_UP(config->low_power_lp1_timeout_s, 20), 254);
+    ret = iqs5xx_write_reg8(dev, IQS5XX_TIMEOUT_LP1, (uint8_t)lp1_timeout_units);
+    if (ret < 0) {
+        LOG_ERR("Failed to set LP1-to-LP2 timeout: %d", ret);
+        return ret;
+    }
+
+    return 0;
+}
+
 static void iqs5xx_button_release_work_handler(struct k_work *work) {
     struct k_work_delayable *dwork = k_work_delayable_from_work(work);
     struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, button_release_work);
@@ -493,8 +536,14 @@ static int iqs5xx_setup_device(const struct device *dev) {
     k_msleep(10);
 
     // Enable event mode and trackpad events.
-    ret = iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONFIG_1,
-                            IQS5XX_EVENT_MODE | IQS5XX_TP_EVENT | IQS5XX_GESTURE_EVENT);
+    uint8_t event_config = IQS5XX_EVENT_MODE | IQS5XX_TP_EVENT | IQS5XX_GESTURE_EVENT;
+    if (config->low_power) {
+        /* Proximity wakes the controller from LP1/LP2 before a full touch or
+         * movement report is available. Keep it as an event source so RDY
+         * also wakes the host-side work path promptly. */
+        event_config |= IQS5XX_PROX_EVENT;
+    }
+    ret = iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONFIG_1, event_config);
     if (ret < 0) {
         LOG_ERR("Failed to configure event mode: %d", ret);
         return ret;
@@ -519,6 +568,11 @@ static int iqs5xx_setup_device(const struct device *dev) {
             LOG_ERR("Failed to set active report rate: %d", ret);
             return ret;
         }
+    }
+
+    ret = iqs5xx_configure_low_power(dev);
+    if (ret < 0) {
+        return ret;
     }
 
     // TODO: Expose these through dts bindings.
@@ -718,6 +772,13 @@ static int iqs5xx_init(const struct device *dev) {
         .bottom_beta = DT_INST_PROP_OR(n, bottom_beta, 5),                                         \
         .stationary_threshold = DT_INST_PROP_OR(n, stationary_threshold, 5),                       \
         .report_rate_active_ms = DT_INST_PROP_OR(n, report_rate_active_ms, 10),                    \
+        .low_power = DT_INST_PROP(n, low_power),                                                   \
+        .low_power_idle_timeout_s = DT_INST_PROP_OR(n, low_power_idle_timeout_s, 5),              \
+        .low_power_lp1_timeout_s = DT_INST_PROP_OR(n, low_power_lp1_timeout_s, 300),              \
+        .low_power_lp1_report_rate_ms =                                                           \
+            DT_INST_PROP_OR(n, low_power_lp1_report_rate_ms, 80),                                 \
+        .low_power_lp2_report_rate_ms =                                                           \
+            DT_INST_PROP_OR(n, low_power_lp2_report_rate_ms, 320),                                \
     };                                                                                             \
     DEVICE_DT_INST_DEFINE(n, iqs5xx_init, NULL, &iqs5xx_data_##n, &iqs5xx_config_##n, POST_KERNEL, \
                           CONFIG_INPUT_INIT_PRIORITY, NULL);

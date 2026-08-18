@@ -25,6 +25,7 @@ Feel free to send a pull request if you test with any of the following models:
 - Vertical scroll.
 - Horizontal scroll.
 - Driver-recognized four-direction three-finger swipe.
+- Optional automatic two-stage low-power mode with touch wake-up.
 
 ## Usage
 
@@ -68,10 +69,24 @@ Feel free to send a pull request if you test with any of the following models:
         bottom-beta = <5>;
         stationary-threshold = <5>;
 
+        /* After 5s idle use LP1; after 5min in LP1 use deeper LP2. */
+        low-power;
+        low-power-idle-timeout-s = <5>;
+        low-power-lp1-timeout-s = <300>;
+        low-power-lp1-report-rate-ms = <80>;
+        low-power-lp2-report-rate-ms = <320>;
+
         switch-xy;
     };
 };
 ```
+
+Low-power mode uses the IQS5xx automatic sensing state machine. LP1 and LP2
+keep the regular trackpad channels active at progressively slower scan rates,
+so the entire surface can wake the controller. The driver deliberately does
+not use the lower-current ALP channel because its electrode selection,
+sensitivity, and ATI setup are hardware-specific. It also does not use the
+controller's suspend state, which would require a separate wake signal.
 
 The IQS5xx gesture engine does not provide a native three-finger swipe. When
 `three-finger-swipe` is enabled, the driver reads the first three absolute

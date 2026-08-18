@@ -99,3 +99,38 @@ properties:
       chip at whatever it last had. 5ms (200Hz) is the practical floor for the
       IQS572 — going faster risks the chip not finishing its sense cycle in time.
     default: 10
+
+  low-power:
+    type: boolean
+    description: |
+      Enable the IQS5xx automatic Idle -> LP1 -> LP2 state machine. LP1 and
+      LP2 continue scanning the full trackpad for proximity, so touching the
+      surface returns the controller to active mode without a reset pin.
+
+  low-power-idle-timeout-s:
+    type: int
+    description: |
+      Number of seconds without touch in Idle mode before entering LP1.
+    default: 5
+
+  low-power-lp1-timeout-s:
+    type: int
+    description: |
+      Approximate seconds spent in LP1 before entering LP2. The hardware
+      stores this value in 20-second units, so the driver rounds up. Set to 0
+      to remain in LP1 indefinitely.
+    default: 300
+
+  low-power-lp1-report-rate-ms:
+    type: int
+    description: |
+      Trackpad scan interval in LP1. A longer interval saves more power but
+      adds up to this much latency to touch wake-up.
+    default: 80
+
+  low-power-lp2-report-rate-ms:
+    type: int
+    description: |
+      Trackpad scan interval in LP2. A longer interval saves more power but
+      adds up to this much latency to touch wake-up.
+    default: 320

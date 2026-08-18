@@ -14,6 +14,10 @@
 /* Active mode report rate (uint16, ms). Chip default 10 = 100Hz. Lowering
  * to 5-7 ms gives 140-200Hz for smoother tracking under fast motion. */
 #define IQS5XX_REPORT_RATE_ACTIVE 0x057A
+#define IQS5XX_REPORT_RATE_LP1 0x0580
+#define IQS5XX_REPORT_RATE_LP2 0x0582
+#define IQS5XX_TIMEOUT_IDLE 0x0586
+#define IQS5XX_TIMEOUT_LP1 0x0587
 
 #define IQS5XX_X_RESOLUTION 0x066E
 #define IQS5XX_Y_RESOLUTION 0x0670
@@ -150,6 +154,13 @@ struct iqs5xx_config {
 
     // Active-mode report rate in ms; 0 = leave chip at default.
     uint16_t report_rate_active_ms;
+
+    // Automatic low-power configuration.
+    bool low_power;
+    uint8_t low_power_idle_timeout_s;
+    uint16_t low_power_lp1_timeout_s;
+    uint16_t low_power_lp1_report_rate_ms;
+    uint16_t low_power_lp2_report_rate_ms;
 };
 
 struct iqs5xx_data {
