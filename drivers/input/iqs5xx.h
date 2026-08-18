@@ -161,6 +161,15 @@ struct iqs5xx_config {
     uint16_t low_power_lp1_timeout_s;
     uint16_t low_power_lp1_report_rate_ms;
     uint16_t low_power_lp2_report_rate_ms;
+
+    // Cursor continuation at the edge during press-and-hold drag only.
+    bool edge_motion;
+    uint8_t edge_motion_margin_percent;
+    uint16_t edge_motion_delay_ms;
+    uint16_t edge_motion_interval_ms;
+    uint16_t edge_motion_ramp_ms;
+    uint8_t edge_motion_min_step;
+    uint8_t edge_motion_max_step;
 };
 
 struct iqs5xx_data {
@@ -168,11 +177,17 @@ struct iqs5xx_data {
     struct gpio_callback rdy_cb;
     struct k_work work;
     struct k_work_delayable button_release_work;
+    struct k_work_delayable edge_motion_work;
     // TODO: Pack flags into a bitfield to save space.
     bool initialized;
     // Flag to indicate if the button was pressed in a previous cycle.
     uint8_t buttons_pressed;
     bool active_hold;
+    uint8_t finger_count;
+    bool edge_motion_pending;
+    int8_t edge_motion_dir_x;
+    int8_t edge_motion_dir_y;
+    int64_t edge_motion_started_at;
     bool three_finger_session_active;
     bool three_finger_swipe_triggered;
     uint16_t three_finger_start_x;

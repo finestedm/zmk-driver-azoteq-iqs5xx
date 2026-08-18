@@ -30,6 +30,7 @@ LOG_MODULE_REGISTER(iqs5xx, CONFIG_INPUT_LOG_LEVEL);
 #define IQS5XX_I2C_RETRIES 10
 #define IQS5XX_I2C_RETRY_BACKOFF_US 250
 #define IQS5XX_POINTER_BURST_SIZE 9
+#define IQS5XX_ONE_FINGER_BURST_SIZE 13
 #define IQS5XX_THREE_FINGER_BURST_SIZE 27
 #define IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE INPUT_BTN_3
 #define IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE INPUT_BTN_4
@@ -184,6 +185,114 @@ static int iqs5xx_configure_low_power(const struct device *dev) {
     return 0;
 }
 
+static void iqs5xx_cancel_edge_motion(struct iqs5xx_data *data) {
+    data->edge_motion_pending = false;
+    data->edge_motion_dir_x = 0;
+    data->edge_motion_dir_y = 0;
+    k_work_cancel_delayable(&data->edge_motion_work);
+}
+
+static void iqs5xx_edge_motion_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, edge_motion_work);
+    const struct iqs5xx_config *config = data->dev->config;
+
+    if (!data->edge_motion_pending || !data->active_hold || data->finger_count != 1 ||
+        (data->edge_motion_dir_x == 0 && data->edge_motion_dir_y == 0)) {
+        iqs5xx_cancel_edge_motion(data);
+        return;
+    }
+
+    int64_t ramp_elapsed = k_uptime_get() - data->edge_motion_started_at -
+                           config->edge_motion_delay_ms;
+    if (ramp_elapsed < 0) {
+        ramp_elapsed = 0;
+    }
+
+    uint16_t step = config->edge_motion_min_step;
+    if (config->edge_motion_ramp_ms > 0 &&
+        config->edge_motion_max_step > config->edge_motion_min_step) {
+        if (ramp_elapsed >= config->edge_motion_ramp_ms) {
+            step = config->edge_motion_max_step;
+        } else {
+            step += ((uint32_t)(config->edge_motion_max_step -
+                                config->edge_motion_min_step) *
+                     ramp_elapsed) /
+                    config->edge_motion_ramp_ms;
+        }
+    }
+
+    int16_t rel_x = data->edge_motion_dir_x * step;
+    int16_t rel_y = data->edge_motion_dir_y * step;
+    if (rel_x != 0 && rel_y != 0) {
+        input_report_rel(data->dev, INPUT_REL_X, rel_x, false, K_FOREVER);
+        input_report_rel(data->dev, INPUT_REL_Y, rel_y, true, K_FOREVER);
+    } else if (rel_x != 0) {
+        input_report_rel(data->dev, INPUT_REL_X, rel_x, true, K_FOREVER);
+    } else {
+        input_report_rel(data->dev, INPUT_REL_Y, rel_y, true, K_FOREVER);
+    }
+
+    uint16_t interval_ms = MAX(config->edge_motion_interval_ms, 1);
+    k_work_schedule(&data->edge_motion_work, K_MSEC(interval_ms));
+}
+
+static bool iqs5xx_in_low_edge(uint16_t position, uint16_t resolution, uint16_t margin) {
+    return resolution > 0 && position <= margin;
+}
+
+static bool iqs5xx_in_high_edge(uint16_t position, uint16_t resolution, uint16_t margin) {
+    return resolution > 0 && position >= resolution - margin;
+}
+
+static void iqs5xx_update_edge_motion(struct iqs5xx_data *data, int16_t rel_x, int16_t rel_y,
+                                      uint16_t abs_x, uint16_t abs_y) {
+    const struct iqs5xx_config *config = data->dev->config;
+
+    if (!config->edge_motion || !data->active_hold || data->finger_count != 1 ||
+        data->x_resolution == 0 || data->y_resolution == 0) {
+        iqs5xx_cancel_edge_motion(data);
+        return;
+    }
+
+    uint8_t margin_percent = MIN(config->edge_motion_margin_percent, 49);
+    uint16_t margin_x = MAX(((uint32_t)data->x_resolution * margin_percent) / 100, 1);
+    uint16_t margin_y = MAX(((uint32_t)data->y_resolution * margin_percent) / 100, 1);
+    int8_t dir_x = data->edge_motion_dir_x;
+    int8_t dir_y = data->edge_motion_dir_y;
+
+    if (rel_x < 0) {
+        dir_x = iqs5xx_in_low_edge(abs_x, data->x_resolution, margin_x) ? -1 : 0;
+    } else if (rel_x > 0) {
+        dir_x = iqs5xx_in_high_edge(abs_x, data->x_resolution, margin_x) ? 1 : 0;
+    } else if ((dir_x < 0 && !iqs5xx_in_low_edge(abs_x, data->x_resolution, margin_x)) ||
+               (dir_x > 0 && !iqs5xx_in_high_edge(abs_x, data->x_resolution, margin_x))) {
+        dir_x = 0;
+    }
+
+    if (rel_y < 0) {
+        dir_y = iqs5xx_in_low_edge(abs_y, data->y_resolution, margin_y) ? -1 : 0;
+    } else if (rel_y > 0) {
+        dir_y = iqs5xx_in_high_edge(abs_y, data->y_resolution, margin_y) ? 1 : 0;
+    } else if ((dir_y < 0 && !iqs5xx_in_low_edge(abs_y, data->y_resolution, margin_y)) ||
+               (dir_y > 0 && !iqs5xx_in_high_edge(abs_y, data->y_resolution, margin_y))) {
+        dir_y = 0;
+    }
+
+    if (dir_x == 0 && dir_y == 0) {
+        iqs5xx_cancel_edge_motion(data);
+        return;
+    }
+
+    data->edge_motion_dir_x = dir_x;
+    data->edge_motion_dir_y = dir_y;
+    if (!data->edge_motion_pending) {
+        data->edge_motion_pending = true;
+        data->edge_motion_started_at = k_uptime_get();
+        k_work_schedule(&data->edge_motion_work, K_MSEC(config->edge_motion_delay_ms));
+    }
+}
+
 static void iqs5xx_button_release_work_handler(struct k_work *work) {
     struct k_work_delayable *dwork = k_work_delayable_from_work(work);
     struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, button_release_work);
@@ -203,6 +312,7 @@ static void iqs5xx_button_release_work_handler(struct k_work *work) {
 
 static void iqs5xx_release_all_buttons(struct iqs5xx_data *data) {
     k_work_cancel_delayable(&data->button_release_work);
+    iqs5xx_cancel_edge_motion(data);
 
     for (int i = 0; i < 3; i++) {
         bool pressed = (data->buttons_pressed & BIT(i)) != 0 ||
@@ -341,8 +451,10 @@ static void iqs5xx_work_handler(struct k_work *work) {
      * state but we just discard them and ack.
      */
     uint8_t buf[IQS5XX_THREE_FINGER_BURST_SIZE];
-    size_t burst_size = config->three_finger_swipe ? IQS5XX_THREE_FINGER_BURST_SIZE
-                                                   : IQS5XX_POINTER_BURST_SIZE;
+    size_t burst_size = config->three_finger_swipe
+                            ? IQS5XX_THREE_FINGER_BURST_SIZE
+                            : (config->edge_motion ? IQS5XX_ONE_FINGER_BURST_SIZE
+                                                   : IQS5XX_POINTER_BURST_SIZE);
     ret = iqs5xx_read_burst(dev, IQS5XX_GESTURE_EVENTS_0, buf, burst_size);
     if (ret < 0) {
         LOG_ERR("Failed burst read of event registers: %d", ret);
@@ -355,10 +467,12 @@ static void iqs5xx_work_handler(struct k_work *work) {
     num_fingers = buf[4];
     rel_x = (int16_t)((buf[5] << 8) | buf[6]);
     rel_y = (int16_t)((buf[7] << 8) | buf[8]);
-    if (config->three_finger_swipe) {
+    if (config->three_finger_swipe || config->edge_motion) {
         /* Each finger occupies seven bytes: X, Y, strength, and area. */
         finger_x[0] = (uint16_t)((buf[9] << 8) | buf[10]);
         finger_y[0] = (uint16_t)((buf[11] << 8) | buf[12]);
+    }
+    if (config->three_finger_swipe) {
         finger_x[1] = (uint16_t)((buf[16] << 8) | buf[17]);
         finger_y[1] = (uint16_t)((buf[18] << 8) | buf[19]);
         finger_x[2] = (uint16_t)((buf[23] << 8) | buf[24]);
@@ -369,8 +483,16 @@ static void iqs5xx_work_handler(struct k_work *work) {
         LOG_INF("Device reset detected, sending ACK_RESET");
         data->three_finger_session_active = false;
         data->three_finger_swipe_triggered = false;
+        data->active_hold = false;
+        data->finger_count = 0;
+        iqs5xx_cancel_edge_motion(data);
         iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONTROL_0, IQS5XX_ACK_RESET);
         goto end_comm;
+    }
+
+    data->finger_count = num_fingers;
+    if (num_fingers != 1) {
+        iqs5xx_cancel_edge_motion(data);
     }
 
     /*
@@ -426,6 +548,7 @@ static void iqs5xx_work_handler(struct k_work *work) {
         LOG_INF("Hold became inactive");
         input_report_key(dev, LEFT_BUTTON_CODE, 0, true, K_FOREVER);
         data->active_hold = false;
+        iqs5xx_cancel_edge_motion(data);
     } else if (button_pressed) {
         // Cancel any pending release.
         k_work_cancel_delayable(&data->button_release_work);
@@ -474,6 +597,8 @@ static void iqs5xx_work_handler(struct k_work *work) {
             input_report_rel(dev, INPUT_REL_Y, rel_y, true, K_FOREVER);
         }
     }
+
+    iqs5xx_update_edge_motion(data, rel_x, rel_y, finger_x[0], finger_y[0]);
 
 end_comm:
     // End communication window.
@@ -615,19 +740,21 @@ static int iqs5xx_setup_device(const struct device *dev) {
         return ret;
     }
 
-    if (config->three_finger_swipe) {
+    if (config->three_finger_swipe || config->edge_motion) {
         ret = iqs5xx_read_reg16(dev, IQS5XX_X_RESOLUTION, &data->x_resolution);
         if (ret < 0) {
-            LOG_ERR("Failed to read X resolution for three-finger swipe: %d", ret);
+            LOG_ERR("Failed to read X resolution for coordinate features: %d", ret);
             return ret;
         }
 
         ret = iqs5xx_read_reg16(dev, IQS5XX_Y_RESOLUTION, &data->y_resolution);
         if (ret < 0) {
-            LOG_ERR("Failed to read Y resolution for three-finger swipe: %d", ret);
+            LOG_ERR("Failed to read Y resolution for coordinate features: %d", ret);
             return ret;
         }
+    }
 
+    if (config->three_finger_swipe) {
         ret = iqs5xx_write_reg8(dev, IQS5XX_MAX_MULTITOUCHES, 3);
         if (ret < 0) {
             LOG_ERR("Failed to enable three simultaneous touches: %d", ret);
@@ -676,6 +803,7 @@ static int iqs5xx_init(const struct device *dev) {
     data->dev = dev;
     k_work_init(&data->work, iqs5xx_work_handler);
     k_work_init_delayable(&data->button_release_work, iqs5xx_button_release_work_handler);
+    k_work_init_delayable(&data->edge_motion_work, iqs5xx_edge_motion_work_handler);
 
     // Configure reset GPIO if available.
     if (config->reset_gpio.port) {
@@ -779,6 +907,13 @@ static int iqs5xx_init(const struct device *dev) {
             DT_INST_PROP_OR(n, low_power_lp1_report_rate_ms, 80),                                 \
         .low_power_lp2_report_rate_ms =                                                           \
             DT_INST_PROP_OR(n, low_power_lp2_report_rate_ms, 320),                                \
+        .edge_motion = DT_INST_PROP(n, edge_motion),                                               \
+        .edge_motion_margin_percent = DT_INST_PROP_OR(n, edge_motion_margin_percent, 6),           \
+        .edge_motion_delay_ms = DT_INST_PROP_OR(n, edge_motion_delay_ms, 120),                     \
+        .edge_motion_interval_ms = DT_INST_PROP_OR(n, edge_motion_interval_ms, 16),                \
+        .edge_motion_ramp_ms = DT_INST_PROP_OR(n, edge_motion_ramp_ms, 800),                       \
+        .edge_motion_min_step = DT_INST_PROP_OR(n, edge_motion_min_step, 1),                       \
+        .edge_motion_max_step = DT_INST_PROP_OR(n, edge_motion_max_step, 8),                       \
     };                                                                                             \
     DEVICE_DT_INST_DEFINE(n, iqs5xx_init, NULL, &iqs5xx_data_##n, &iqs5xx_config_##n, POST_KERNEL, \
                           CONFIG_INPUT_INIT_PRIORITY, NULL);

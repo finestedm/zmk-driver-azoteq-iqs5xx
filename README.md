@@ -26,6 +26,7 @@ Feel free to send a pull request if you test with any of the following models:
 - Horizontal scroll.
 - Driver-recognized four-direction three-finger swipe.
 - Optional automatic two-stage low-power mode with touch wake-up.
+- Optional edge continuation during press-and-hold drag.
 
 ## Usage
 
@@ -76,6 +77,15 @@ Feel free to send a pull request if you test with any of the following models:
         low-power-lp1-report-rate-ms = <80>;
         low-power-lp2-report-rate-ms = <320>;
 
+        /* Continue a held drag when the finger reaches an edge. */
+        edge-motion;
+        edge-motion-margin-percent = <6>;
+        edge-motion-delay-ms = <120>;
+        edge-motion-interval-ms = <16>;
+        edge-motion-ramp-ms = <800>;
+        edge-motion-min-step = <1>;
+        edge-motion-max-step = <8>;
+
         switch-xy;
     };
 };
@@ -87,6 +97,12 @@ so the entire surface can wake the controller. The driver deliberately does
 not use the lower-current ALP channel because its electrode selection,
 sensitivity, and ATI setup are hardware-specific. It also does not use the
 controller's suspend state, which would require a separate wake signal.
+
+Edge motion is gated by the controller's `press-and-hold` gesture and one
+active contact. Entering another gesture, lifting the finger, leaving the edge
+zone, or releasing the hold cancels synthetic movement immediately. Speed
+ramps from `edge-motion-min-step` to `edge-motion-max-step` so selecting text
+near an edge starts controllably but can continue across a larger document.
 
 The IQS5xx gesture engine does not provide a native three-finger swipe. When
 `three-finger-swipe` is enabled, the driver reads the first three absolute
