@@ -29,6 +29,10 @@ LOG_MODULE_REGISTER(iqs5xx, CONFIG_INPUT_LOG_LEVEL);
  */
 #define IQS5XX_I2C_RETRIES 10
 #define IQS5XX_I2C_RETRY_BACKOFF_US 250
+#define IQS5XX_RUNTIME_I2C_RETRIES 3
+#define IQS5XX_RECOVERY_MAX_ATTEMPTS 8
+#define IQS5XX_RECOVERY_BASE_DELAY_MS 5
+#define IQS5XX_RECOVERY_MAX_DELAY_MS 640
 #define IQS5XX_POINTER_BURST_SIZE 9
 #define IQS5XX_ONE_FINGER_BURST_SIZE 13
 #define IQS5XX_THREE_FINGER_BURST_SIZE 27
@@ -66,22 +70,13 @@ static int iqs5xx_i2c_write_read_with_retry(const struct device *dev,
     return ret;
 }
 
-/*
- * Reads do NOT use retry. Runtime work-handler reads are expected to
- * occasionally NACK at end-of-comm-window — the driver handles this by
- * jumping to end_comm and waiting for the next RDY interrupt. Retrying
- * here would burn ~2.5ms per failed read, saturating the work queue
- * during chip transient states (e.g. post-fast-power-cycle ATI) and
- * causing the cursor to stop responding entirely. Single-shot reads
- * preserve the driver's intended fail-fast behavior.
- */
+/* Setup-time reads can tolerate the longer retry window used by writes. */
 static int iqs5xx_read_reg16(const struct device *dev, uint16_t reg, uint16_t *val) {
-    const struct iqs5xx_config *config = dev->config;
     uint8_t buf[2];
     uint8_t reg_buf[2] = {reg >> 8, reg & 0xFF};
     int ret;
 
-    ret = i2c_write_read_dt(&config->i2c, reg_buf, sizeof(reg_buf), buf, sizeof(buf));
+    ret = iqs5xx_i2c_write_read_with_retry(dev, reg_buf, sizeof(reg_buf), buf, sizeof(buf));
     if (ret < 0) {
         return ret;
     }
@@ -91,10 +86,9 @@ static int iqs5xx_read_reg16(const struct device *dev, uint16_t reg, uint16_t *v
 }
 
 static int iqs5xx_read_reg8(const struct device *dev, uint16_t reg, uint8_t *val) {
-    const struct iqs5xx_config *config = dev->config;
     uint8_t reg_buf[2] = {reg >> 8, reg & 0xFF};
 
-    return i2c_write_read_dt(&config->i2c, reg_buf, sizeof(reg_buf), val, 1);
+    return iqs5xx_i2c_write_read_with_retry(dev, reg_buf, sizeof(reg_buf), val, 1);
 }
 
 /*
@@ -105,14 +99,26 @@ static int iqs5xx_read_reg8(const struct device *dev, uint16_t reg, uint8_t *val
  * separate reads — cuts I2C-on-the-wire time substantially and, more
  * importantly, eliminates per-transaction START/RESTART overhead. Less
  * time spent in the work handler = fewer coalesced/missed RDY events =
- * smoother tracking. Single-shot, no retry — same fail-fast philosophy
- * as the per-register reads.
+ * smoother tracking. The datasheet requires a repeated address phase after
+ * a low-power NACK, so runtime reads use a small bounded retry budget rather
+ * than waiting up to one full LP2 scan period for another RDY edge.
  */
 static int iqs5xx_read_burst(const struct device *dev, uint16_t reg, uint8_t *buf, size_t len) {
     const struct iqs5xx_config *config = dev->config;
     uint8_t reg_buf[2] = {reg >> 8, reg & 0xFF};
+    int ret = -EIO;
 
-    return i2c_write_read_dt(&config->i2c, reg_buf, sizeof(reg_buf), buf, len);
+    for (int i = 0; i < IQS5XX_RUNTIME_I2C_RETRIES; i++) {
+        ret = i2c_write_read_dt(&config->i2c, reg_buf, sizeof(reg_buf), buf, len);
+        if (ret == 0) {
+            return 0;
+        }
+        if (i + 1 < IQS5XX_RUNTIME_I2C_RETRIES) {
+            k_usleep(IQS5XX_I2C_RETRY_BACKOFF_US);
+        }
+    }
+
+    return ret;
 }
 
 /*
@@ -326,6 +332,36 @@ static void iqs5xx_release_all_buttons(struct iqs5xx_data *data) {
     data->active_hold = false;
 }
 
+static void iqs5xx_reset_runtime_state(struct iqs5xx_data *data) {
+    iqs5xx_release_all_buttons(data);
+    data->finger_count = 0;
+    data->three_finger_session_active = false;
+    data->three_finger_swipe_triggered = false;
+    data->scroll_x_acc = 0;
+    data->scroll_y_acc = 0;
+}
+
+static void iqs5xx_schedule_recovery(struct iqs5xx_data *data) {
+    if (data->recovery_attempts >= IQS5XX_RECOVERY_MAX_ATTEMPTS) {
+        LOG_ERR("IQS5xx recovery exhausted after %u attempts", data->recovery_attempts);
+        return;
+    }
+
+    uint32_t delay_ms = IQS5XX_RECOVERY_BASE_DELAY_MS << data->recovery_attempts;
+    delay_ms = MIN(delay_ms, IQS5XX_RECOVERY_MAX_DELAY_MS);
+    data->recovery_attempts++;
+    k_work_reschedule(&data->recovery_work, K_MSEC(delay_ms));
+}
+
+static void iqs5xx_recovery_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, recovery_work);
+
+    /* A forced read is permitted while RDY is low. The bounded burst-read
+     * retry handles the first low-power NACK required by the chip protocol. */
+    k_work_submit(&data->work);
+}
+
 static uint16_t iqs5xx_three_finger_centroid(const uint16_t positions[3]) {
     return ((uint32_t)positions[0] + positions[1] + positions[2]) / 3;
 }
@@ -425,6 +461,7 @@ static void iqs5xx_work_handler(struct k_work *work) {
     uint16_t finger_x[3] = {0};
     uint16_t finger_y[3] = {0};
     int ret;
+    bool recovery_needed = false;
 
     /*
      * The normal path preserves AllieCat's 9-byte burst through REL_Y.
@@ -457,9 +494,14 @@ static void iqs5xx_work_handler(struct k_work *work) {
                                                    : IQS5XX_POINTER_BURST_SIZE);
     ret = iqs5xx_read_burst(dev, IQS5XX_GESTURE_EVENTS_0, buf, burst_size);
     if (ret < 0) {
-        LOG_ERR("Failed burst read of event registers: %d", ret);
+        LOG_WRN("Failed burst read after low-power retries: %d", ret);
+        iqs5xx_reset_runtime_state(data);
+        data->awaiting_neutral = true;
+        recovery_needed = true;
         goto end_comm;
     }
+    data->recovery_attempts = 0;
+    k_work_cancel_delayable(&data->recovery_work);
     gesture_events_0 = buf[0];
     gesture_events_1 = buf[1];
     sys_info_0 = buf[2];
@@ -481,16 +523,25 @@ static void iqs5xx_work_handler(struct k_work *work) {
 
     if (sys_info_0 & IQS5XX_SHOW_RESET) {
         LOG_INF("Device reset detected, sending ACK_RESET");
-        data->three_finger_session_active = false;
-        data->three_finger_swipe_triggered = false;
-        data->active_hold = false;
-        data->finger_count = 0;
-        iqs5xx_cancel_edge_motion(data);
+        iqs5xx_reset_runtime_state(data);
+        data->awaiting_neutral = true;
         iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONTROL_0, IQS5XX_ACK_RESET);
+        recovery_needed = true;
         goto end_comm;
     }
 
     data->finger_count = num_fingers;
+    if (data->awaiting_neutral) {
+        /* Never inherit a latched contact or gesture from the controller
+         * across an nRF deep-sleep reboot. Arm input only after a clean
+         * zero-contact frame has been observed. */
+        iqs5xx_reset_runtime_state(data);
+        if (num_fingers == 0) {
+            data->awaiting_neutral = false;
+        }
+        goto end_comm;
+    }
+
     if (num_fingers != 1) {
         iqs5xx_cancel_edge_motion(data);
     }
@@ -602,7 +653,21 @@ static void iqs5xx_work_handler(struct k_work *work) {
 
 end_comm:
     // End communication window.
-    iqs5xx_end_comm_window(dev);
+    ret = iqs5xx_end_comm_window(dev);
+    if (ret < 0) {
+        /* Some controllers report the protocol's final NACK through the I2C
+         * API. Only recover when RDY is still asserted after the command. */
+        k_usleep(IQS5XX_I2C_RETRY_BACKOFF_US);
+        int rdy = gpio_pin_get_dt(&config->rdy_gpio);
+        if (rdy > 0) {
+            LOG_WRN("RDY remained asserted after end-communication: %d", ret);
+            recovery_needed = true;
+        }
+    }
+
+    if (recovery_needed) {
+        iqs5xx_schedule_recovery(data);
+    }
 }
 
 static void iqs5xx_rdy_handler(const struct device *port, struct gpio_callback *cb,
@@ -802,8 +867,11 @@ static int iqs5xx_init(const struct device *dev) {
 
     data->dev = dev;
     k_work_init(&data->work, iqs5xx_work_handler);
+    k_work_init_delayable(&data->recovery_work, iqs5xx_recovery_work_handler);
     k_work_init_delayable(&data->button_release_work, iqs5xx_button_release_work_handler);
     k_work_init_delayable(&data->edge_motion_work, iqs5xx_edge_motion_work_handler);
+    data->awaiting_neutral = true;
+    data->recovery_attempts = 0;
 
     // Configure reset GPIO if available.
     if (config->reset_gpio.port) {
@@ -870,6 +938,7 @@ static int iqs5xx_init(const struct device *dev) {
     }
 
     data->initialized = true;
+    iqs5xx_schedule_recovery(data);
     LOG_INF("IQS5xx trackpad initialized");
 
     return 0;

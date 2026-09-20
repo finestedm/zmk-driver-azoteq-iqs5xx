@@ -176,10 +176,13 @@ struct iqs5xx_data {
     const struct device *dev;
     struct gpio_callback rdy_cb;
     struct k_work work;
+    struct k_work_delayable recovery_work;
     struct k_work_delayable button_release_work;
     struct k_work_delayable edge_motion_work;
     // TODO: Pack flags into a bitfield to save space.
     bool initialized;
+    bool awaiting_neutral;
+    uint8_t recovery_attempts;
     // Flag to indicate if the button was pressed in a previous cycle.
     uint8_t buttons_pressed;
     bool active_hold;
