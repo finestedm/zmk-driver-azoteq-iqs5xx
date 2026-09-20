@@ -29,6 +29,17 @@ LOG_MODULE_REGISTER(iqs5xx, CONFIG_INPUT_LOG_LEVEL);
  */
 #define IQS5XX_I2C_RETRIES 10
 #define IQS5XX_I2C_RETRY_BACKOFF_US 250
+#define IQS5XX_RUNTIME_I2C_RETRIES 3
+#define IQS5XX_RECOVERY_MAX_ATTEMPTS 8
+#define IQS5XX_RECOVERY_BASE_DELAY_MS 5
+#define IQS5XX_RECOVERY_MAX_DELAY_MS 640
+#define IQS5XX_POINTER_BURST_SIZE 9
+#define IQS5XX_ONE_FINGER_BURST_SIZE 13
+#define IQS5XX_THREE_FINGER_BURST_SIZE 27
+#define IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE INPUT_BTN_3
+#define IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE INPUT_BTN_4
+#define IQS5XX_THREE_FINGER_SWIPE_UP_CODE INPUT_BTN_5
+#define IQS5XX_THREE_FINGER_SWIPE_DOWN_CODE INPUT_BTN_6
 
 static int iqs5xx_i2c_write_with_retry(const struct device *dev,
                                        const uint8_t *buf, size_t len) {
@@ -59,22 +70,13 @@ static int iqs5xx_i2c_write_read_with_retry(const struct device *dev,
     return ret;
 }
 
-/*
- * Reads do NOT use retry. Runtime work-handler reads are expected to
- * occasionally NACK at end-of-comm-window — the driver handles this by
- * jumping to end_comm and waiting for the next RDY interrupt. Retrying
- * here would burn ~2.5ms per failed read, saturating the work queue
- * during chip transient states (e.g. post-fast-power-cycle ATI) and
- * causing the cursor to stop responding entirely. Single-shot reads
- * preserve the driver's intended fail-fast behavior.
- */
+/* Setup-time reads can tolerate the longer retry window used by writes. */
 static int iqs5xx_read_reg16(const struct device *dev, uint16_t reg, uint16_t *val) {
-    const struct iqs5xx_config *config = dev->config;
     uint8_t buf[2];
     uint8_t reg_buf[2] = {reg >> 8, reg & 0xFF};
     int ret;
 
-    ret = i2c_write_read_dt(&config->i2c, reg_buf, sizeof(reg_buf), buf, sizeof(buf));
+    ret = iqs5xx_i2c_write_read_with_retry(dev, reg_buf, sizeof(reg_buf), buf, sizeof(buf));
     if (ret < 0) {
         return ret;
     }
@@ -84,10 +86,9 @@ static int iqs5xx_read_reg16(const struct device *dev, uint16_t reg, uint16_t *v
 }
 
 static int iqs5xx_read_reg8(const struct device *dev, uint16_t reg, uint8_t *val) {
-    const struct iqs5xx_config *config = dev->config;
     uint8_t reg_buf[2] = {reg >> 8, reg & 0xFF};
 
-    return i2c_write_read_dt(&config->i2c, reg_buf, sizeof(reg_buf), val, 1);
+    return iqs5xx_i2c_write_read_with_retry(dev, reg_buf, sizeof(reg_buf), val, 1);
 }
 
 /*
@@ -98,14 +99,26 @@ static int iqs5xx_read_reg8(const struct device *dev, uint16_t reg, uint8_t *val
  * separate reads — cuts I2C-on-the-wire time substantially and, more
  * importantly, eliminates per-transaction START/RESTART overhead. Less
  * time spent in the work handler = fewer coalesced/missed RDY events =
- * smoother tracking. Single-shot, no retry — same fail-fast philosophy
- * as the per-register reads.
+ * smoother tracking. The datasheet requires a repeated address phase after
+ * a low-power NACK, so runtime reads use a small bounded retry budget rather
+ * than waiting up to one full LP2 scan period for another RDY edge.
  */
 static int iqs5xx_read_burst(const struct device *dev, uint16_t reg, uint8_t *buf, size_t len) {
     const struct iqs5xx_config *config = dev->config;
     uint8_t reg_buf[2] = {reg >> 8, reg & 0xFF};
+    int ret = -EIO;
 
-    return i2c_write_read_dt(&config->i2c, reg_buf, sizeof(reg_buf), buf, len);
+    for (int i = 0; i < IQS5XX_RUNTIME_I2C_RETRIES; i++) {
+        ret = i2c_write_read_dt(&config->i2c, reg_buf, sizeof(reg_buf), buf, len);
+        if (ret == 0) {
+            return 0;
+        }
+        if (i + 1 < IQS5XX_RUNTIME_I2C_RETRIES) {
+            k_usleep(IQS5XX_I2C_RETRY_BACKOFF_US);
+        }
+    }
+
+    return ret;
 }
 
 /*
@@ -135,6 +148,157 @@ static int iqs5xx_end_comm_window(const struct device *dev) {
     return i2c_write_dt(&config->i2c, buf, sizeof(buf));
 }
 
+static int iqs5xx_configure_low_power(const struct device *dev) {
+    const struct iqs5xx_config *config = dev->config;
+    int ret;
+
+    if (!config->low_power) {
+        return 0;
+    }
+
+    ret = iqs5xx_write_reg16(dev, IQS5XX_REPORT_RATE_LP1,
+                             config->low_power_lp1_report_rate_ms);
+    if (ret < 0) {
+        LOG_ERR("Failed to set LP1 report rate: %d", ret);
+        return ret;
+    }
+
+    ret = iqs5xx_write_reg16(dev, IQS5XX_REPORT_RATE_LP2,
+                             config->low_power_lp2_report_rate_ms);
+    if (ret < 0) {
+        LOG_ERR("Failed to set LP2 report rate: %d", ret);
+        return ret;
+    }
+
+    ret = iqs5xx_write_reg8(dev, IQS5XX_TIMEOUT_IDLE,
+                            config->low_power_idle_timeout_s);
+    if (ret < 0) {
+        LOG_ERR("Failed to set idle-to-LP1 timeout: %d", ret);
+        return ret;
+    }
+
+    /* The controller stores this timeout in 20-second units. Zero in the
+     * devicetree means that LP2 is disabled; register value 255 means never. */
+    uint16_t lp1_timeout_units = config->low_power_lp1_timeout_s == 0
+                                     ? 255
+                                     : MIN(DIV_ROUND_UP(config->low_power_lp1_timeout_s, 20), 254);
+    ret = iqs5xx_write_reg8(dev, IQS5XX_TIMEOUT_LP1, (uint8_t)lp1_timeout_units);
+    if (ret < 0) {
+        LOG_ERR("Failed to set LP1-to-LP2 timeout: %d", ret);
+        return ret;
+    }
+
+    return 0;
+}
+
+static void iqs5xx_cancel_edge_motion(struct iqs5xx_data *data) {
+    data->edge_motion_pending = false;
+    data->edge_motion_dir_x = 0;
+    data->edge_motion_dir_y = 0;
+    k_work_cancel_delayable(&data->edge_motion_work);
+}
+
+static void iqs5xx_edge_motion_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, edge_motion_work);
+    const struct iqs5xx_config *config = data->dev->config;
+
+    if (!data->edge_motion_pending || !data->active_hold || data->finger_count != 1 ||
+        (data->edge_motion_dir_x == 0 && data->edge_motion_dir_y == 0)) {
+        iqs5xx_cancel_edge_motion(data);
+        return;
+    }
+
+    int64_t ramp_elapsed = k_uptime_get() - data->edge_motion_started_at -
+                           config->edge_motion_delay_ms;
+    if (ramp_elapsed < 0) {
+        ramp_elapsed = 0;
+    }
+
+    uint16_t step = config->edge_motion_min_step;
+    if (config->edge_motion_ramp_ms > 0 &&
+        config->edge_motion_max_step > config->edge_motion_min_step) {
+        if (ramp_elapsed >= config->edge_motion_ramp_ms) {
+            step = config->edge_motion_max_step;
+        } else {
+            step += ((uint32_t)(config->edge_motion_max_step -
+                                config->edge_motion_min_step) *
+                     ramp_elapsed) /
+                    config->edge_motion_ramp_ms;
+        }
+    }
+
+    int16_t rel_x = data->edge_motion_dir_x * step;
+    int16_t rel_y = data->edge_motion_dir_y * step;
+    if (rel_x != 0 && rel_y != 0) {
+        input_report_rel(data->dev, INPUT_REL_X, rel_x, false, K_FOREVER);
+        input_report_rel(data->dev, INPUT_REL_Y, rel_y, true, K_FOREVER);
+    } else if (rel_x != 0) {
+        input_report_rel(data->dev, INPUT_REL_X, rel_x, true, K_FOREVER);
+    } else {
+        input_report_rel(data->dev, INPUT_REL_Y, rel_y, true, K_FOREVER);
+    }
+
+    uint16_t interval_ms = MAX(config->edge_motion_interval_ms, 1);
+    k_work_schedule(&data->edge_motion_work, K_MSEC(interval_ms));
+}
+
+static bool iqs5xx_in_low_edge(uint16_t position, uint16_t resolution, uint16_t margin) {
+    return resolution > 0 && position <= margin;
+}
+
+static bool iqs5xx_in_high_edge(uint16_t position, uint16_t resolution, uint16_t margin) {
+    return resolution > 0 && position >= resolution - margin;
+}
+
+static void iqs5xx_update_edge_motion(struct iqs5xx_data *data, int16_t rel_x, int16_t rel_y,
+                                      uint16_t abs_x, uint16_t abs_y) {
+    const struct iqs5xx_config *config = data->dev->config;
+
+    if (!config->edge_motion || !data->active_hold || data->finger_count != 1 ||
+        data->x_resolution == 0 || data->y_resolution == 0) {
+        iqs5xx_cancel_edge_motion(data);
+        return;
+    }
+
+    uint8_t margin_percent = MIN(config->edge_motion_margin_percent, 49);
+    uint16_t margin_x = MAX(((uint32_t)data->x_resolution * margin_percent) / 100, 1);
+    uint16_t margin_y = MAX(((uint32_t)data->y_resolution * margin_percent) / 100, 1);
+    int8_t dir_x = data->edge_motion_dir_x;
+    int8_t dir_y = data->edge_motion_dir_y;
+
+    if (rel_x < 0) {
+        dir_x = iqs5xx_in_low_edge(abs_x, data->x_resolution, margin_x) ? -1 : 0;
+    } else if (rel_x > 0) {
+        dir_x = iqs5xx_in_high_edge(abs_x, data->x_resolution, margin_x) ? 1 : 0;
+    } else if ((dir_x < 0 && !iqs5xx_in_low_edge(abs_x, data->x_resolution, margin_x)) ||
+               (dir_x > 0 && !iqs5xx_in_high_edge(abs_x, data->x_resolution, margin_x))) {
+        dir_x = 0;
+    }
+
+    if (rel_y < 0) {
+        dir_y = iqs5xx_in_low_edge(abs_y, data->y_resolution, margin_y) ? -1 : 0;
+    } else if (rel_y > 0) {
+        dir_y = iqs5xx_in_high_edge(abs_y, data->y_resolution, margin_y) ? 1 : 0;
+    } else if ((dir_y < 0 && !iqs5xx_in_low_edge(abs_y, data->y_resolution, margin_y)) ||
+               (dir_y > 0 && !iqs5xx_in_high_edge(abs_y, data->y_resolution, margin_y))) {
+        dir_y = 0;
+    }
+
+    if (dir_x == 0 && dir_y == 0) {
+        iqs5xx_cancel_edge_motion(data);
+        return;
+    }
+
+    data->edge_motion_dir_x = dir_x;
+    data->edge_motion_dir_y = dir_y;
+    if (!data->edge_motion_pending) {
+        data->edge_motion_pending = true;
+        data->edge_motion_started_at = k_uptime_get();
+        k_work_schedule(&data->edge_motion_work, K_MSEC(config->edge_motion_delay_ms));
+    }
+}
+
 static void iqs5xx_button_release_work_handler(struct k_work *work) {
     struct k_work_delayable *dwork = k_work_delayable_from_work(work);
     struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, button_release_work);
@@ -152,18 +316,157 @@ static void iqs5xx_button_release_work_handler(struct k_work *work) {
     }
 }
 
+static void iqs5xx_release_all_buttons(struct iqs5xx_data *data) {
+    k_work_cancel_delayable(&data->button_release_work);
+    iqs5xx_cancel_edge_motion(data);
+
+    for (int i = 0; i < 3; i++) {
+        bool pressed = (data->buttons_pressed & BIT(i)) != 0 ||
+                       (i == 0 && data->active_hold);
+        if (pressed) {
+            input_report_key(data->dev, INPUT_BTN_0 + i, 0, true, K_FOREVER);
+        }
+    }
+
+    data->buttons_pressed = 0;
+    data->active_hold = false;
+}
+
+static void iqs5xx_reset_runtime_state(struct iqs5xx_data *data) {
+    iqs5xx_release_all_buttons(data);
+    data->finger_count = 0;
+    data->three_finger_session_active = false;
+    data->three_finger_swipe_triggered = false;
+    data->scroll_x_acc = 0;
+    data->scroll_y_acc = 0;
+}
+
+static void iqs5xx_schedule_recovery(struct iqs5xx_data *data) {
+    if (data->recovery_attempts >= IQS5XX_RECOVERY_MAX_ATTEMPTS) {
+        LOG_ERR("IQS5xx recovery exhausted after %u attempts", data->recovery_attempts);
+        return;
+    }
+
+    uint32_t delay_ms = IQS5XX_RECOVERY_BASE_DELAY_MS << data->recovery_attempts;
+    delay_ms = MIN(delay_ms, IQS5XX_RECOVERY_MAX_DELAY_MS);
+    data->recovery_attempts++;
+    k_work_reschedule(&data->recovery_work, K_MSEC(delay_ms));
+}
+
+static void iqs5xx_recovery_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, recovery_work);
+
+    /* A forced read is permitted while RDY is low. The bounded burst-read
+     * retry handles the first low-power NACK required by the chip protocol. */
+    k_work_submit(&data->work);
+}
+
+static uint16_t iqs5xx_three_finger_centroid(const uint16_t positions[3]) {
+    return ((uint32_t)positions[0] + positions[1] + positions[2]) / 3;
+}
+
+static bool iqs5xx_handle_three_finger_swipe(struct iqs5xx_data *data, uint8_t num_fingers,
+                                             const uint16_t finger_x[3],
+                                             const uint16_t finger_y[3]) {
+    const struct iqs5xx_config *config = data->dev->config;
+
+    if (!config->three_finger_swipe) {
+        return false;
+    }
+
+    if (data->three_finger_session_active) {
+        if (num_fingers == 0) {
+            data->three_finger_session_active = false;
+            data->three_finger_swipe_triggered = false;
+            return true;
+        }
+        if (num_fingers != 3) {
+            return true;
+        }
+    } else {
+        if (num_fingers != 3 || data->x_resolution == 0 || data->y_resolution == 0) {
+            return false;
+        }
+
+        data->three_finger_session_active = true;
+        data->three_finger_swipe_triggered = false;
+        data->three_finger_start_x = iqs5xx_three_finger_centroid(finger_x);
+        data->three_finger_start_y = iqs5xx_three_finger_centroid(finger_y);
+        return true;
+    }
+
+    if (data->three_finger_swipe_triggered) {
+        return true;
+    }
+
+    int32_t delta_x = (int32_t)iqs5xx_three_finger_centroid(finger_x) -
+                      data->three_finger_start_x;
+    int32_t delta_y = (int32_t)iqs5xx_three_finger_centroid(finger_y) -
+                      data->three_finger_start_y;
+    if (config->three_finger_swipe_invert_x) {
+        delta_x = -delta_x;
+    }
+    if (config->three_finger_swipe_invert_y) {
+        delta_y = -delta_y;
+    }
+
+    uint32_t abs_delta_x = delta_x < 0 ? (uint32_t)-delta_x : (uint32_t)delta_x;
+    uint32_t abs_delta_y = delta_y < 0 ? (uint32_t)-delta_y : (uint32_t)delta_y;
+    uint8_t threshold_percent = config->three_finger_swipe_threshold_percent;
+    if (threshold_percent < 1) {
+        threshold_percent = 1;
+    } else if (threshold_percent > 50) {
+        threshold_percent = 50;
+    }
+
+    uint16_t threshold_x = ((uint32_t)data->x_resolution * threshold_percent) / 100;
+    uint16_t threshold_y = ((uint32_t)data->y_resolution * threshold_percent) / 100;
+    if (threshold_x == 0) {
+        threshold_x = 1;
+    }
+    if (threshold_y == 0) {
+        threshold_y = 1;
+    }
+
+    /* Select one clearly dominant axis. Diagonal or short movement stays in
+     * the same contact session without emitting an ambiguous gesture. */
+    bool horizontal = abs_delta_x >= threshold_x && abs_delta_x * 2 >= abs_delta_y * 3;
+    bool vertical = abs_delta_y >= threshold_y && abs_delta_y * 2 >= abs_delta_x * 3;
+    if (!horizontal && !vertical) {
+        return true;
+    }
+
+    uint16_t code;
+    if (horizontal) {
+        code = delta_x < 0 ? IQS5XX_THREE_FINGER_SWIPE_LEFT_CODE
+                           : IQS5XX_THREE_FINGER_SWIPE_RIGHT_CODE;
+    } else {
+        code = delta_y < 0 ? IQS5XX_THREE_FINGER_SWIPE_UP_CODE
+                           : IQS5XX_THREE_FINGER_SWIPE_DOWN_CODE;
+    }
+    input_report_key(data->dev, code, 1, true, K_FOREVER);
+    input_report_key(data->dev, code, 0, true, K_FOREVER);
+    data->three_finger_swipe_triggered = true;
+    return true;
+}
+
 static void iqs5xx_work_handler(struct k_work *work) {
     struct iqs5xx_data *data = CONTAINER_OF(work, struct iqs5xx_data, work);
     const struct device *dev = data->dev;
     const struct iqs5xx_config *config = dev->config;
     uint8_t sys_info_0, sys_info_1, gesture_events_0, gesture_events_1;
+    uint8_t num_fingers;
     int16_t rel_x, rel_y;
+    uint16_t finger_x[3] = {0};
+    uint16_t finger_y[3] = {0};
     int ret;
+    bool recovery_needed = false;
 
     /*
-     * Single burst read of all per-event status + relative-coordinate
-     * registers (0x000D..0x0015, 9 bytes). Chip auto-increments the
-     * register pointer within a comm window. Order on the wire:
+     * The normal path preserves AllieCat's 9-byte burst through REL_Y.
+     * Three-finger swipe extends the same transaction to 27 bytes through
+     * finger 3 Y. Chip auto-increments the register pointer. The prefix is:
      *
      *   buf[0] 0x000D GESTURE_EVENTS_0
      *   buf[1] 0x000E GESTURE_EVENTS_1
@@ -184,24 +487,63 @@ static void iqs5xx_work_handler(struct k_work *work) {
      * path on chip-reset signaling — buf contents are nonsense in that
      * state but we just discard them and ack.
      */
-    uint8_t buf[9];
-    ret = iqs5xx_read_burst(dev, IQS5XX_GESTURE_EVENTS_0, buf, sizeof(buf));
+    uint8_t buf[IQS5XX_THREE_FINGER_BURST_SIZE];
+    size_t burst_size = config->three_finger_swipe
+                            ? IQS5XX_THREE_FINGER_BURST_SIZE
+                            : (config->edge_motion ? IQS5XX_ONE_FINGER_BURST_SIZE
+                                                   : IQS5XX_POINTER_BURST_SIZE);
+    ret = iqs5xx_read_burst(dev, IQS5XX_GESTURE_EVENTS_0, buf, burst_size);
     if (ret < 0) {
-        LOG_ERR("Failed burst read of event registers: %d", ret);
+        LOG_WRN("Failed burst read after low-power retries: %d", ret);
+        iqs5xx_reset_runtime_state(data);
+        data->awaiting_neutral = true;
+        recovery_needed = true;
         goto end_comm;
     }
+    data->recovery_attempts = 0;
+    k_work_cancel_delayable(&data->recovery_work);
     gesture_events_0 = buf[0];
     gesture_events_1 = buf[1];
     sys_info_0 = buf[2];
     sys_info_1 = buf[3];
-    /* buf[4] = NUM_FINGERS — read but not currently consumed. */
+    num_fingers = buf[4];
     rel_x = (int16_t)((buf[5] << 8) | buf[6]);
     rel_y = (int16_t)((buf[7] << 8) | buf[8]);
+    if (config->three_finger_swipe || config->edge_motion) {
+        /* Each finger occupies seven bytes: X, Y, strength, and area. */
+        finger_x[0] = (uint16_t)((buf[9] << 8) | buf[10]);
+        finger_y[0] = (uint16_t)((buf[11] << 8) | buf[12]);
+    }
+    if (config->three_finger_swipe) {
+        finger_x[1] = (uint16_t)((buf[16] << 8) | buf[17]);
+        finger_y[1] = (uint16_t)((buf[18] << 8) | buf[19]);
+        finger_x[2] = (uint16_t)((buf[23] << 8) | buf[24]);
+        finger_y[2] = (uint16_t)((buf[25] << 8) | buf[26]);
+    }
 
     if (sys_info_0 & IQS5XX_SHOW_RESET) {
         LOG_INF("Device reset detected, sending ACK_RESET");
+        iqs5xx_reset_runtime_state(data);
+        data->awaiting_neutral = true;
         iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONTROL_0, IQS5XX_ACK_RESET);
+        recovery_needed = true;
         goto end_comm;
+    }
+
+    data->finger_count = num_fingers;
+    if (data->awaiting_neutral) {
+        /* Never inherit a latched contact or gesture from the controller
+         * across an nRF deep-sleep reboot. Arm input only after a clean
+         * zero-contact frame has been observed. */
+        iqs5xx_reset_runtime_state(data);
+        if (num_fingers == 0) {
+            data->awaiting_neutral = false;
+        }
+        goto end_comm;
+    }
+
+    if (num_fingers != 1) {
+        iqs5xx_cancel_edge_motion(data);
     }
 
     /*
@@ -213,6 +555,13 @@ static void iqs5xx_work_handler(struct k_work *work) {
      */
     if (sys_info_1 & IQS5XX_RR_MISSED) {
         LOG_WRN("Chip reports RR_MISSED — sample dropped");
+    }
+
+    if (iqs5xx_handle_three_finger_swipe(data, num_fingers, finger_x, finger_y)) {
+        data->scroll_x_acc = 0;
+        data->scroll_y_acc = 0;
+        iqs5xx_release_all_buttons(data);
+        goto end_comm;
     }
 
     bool tp_movement = (sys_info_1 & IQS5XX_TP_MOVEMENT) != 0;
@@ -250,6 +599,7 @@ static void iqs5xx_work_handler(struct k_work *work) {
         LOG_INF("Hold became inactive");
         input_report_key(dev, LEFT_BUTTON_CODE, 0, true, K_FOREVER);
         data->active_hold = false;
+        iqs5xx_cancel_edge_motion(data);
     } else if (button_pressed) {
         // Cancel any pending release.
         k_work_cancel_delayable(&data->button_release_work);
@@ -299,9 +649,25 @@ static void iqs5xx_work_handler(struct k_work *work) {
         }
     }
 
+    iqs5xx_update_edge_motion(data, rel_x, rel_y, finger_x[0], finger_y[0]);
+
 end_comm:
     // End communication window.
-    iqs5xx_end_comm_window(dev);
+    ret = iqs5xx_end_comm_window(dev);
+    if (ret < 0) {
+        /* Some controllers report the protocol's final NACK through the I2C
+         * API. Only recover when RDY is still asserted after the command. */
+        k_usleep(IQS5XX_I2C_RETRY_BACKOFF_US);
+        int rdy = gpio_pin_get_dt(&config->rdy_gpio);
+        if (rdy > 0) {
+            LOG_WRN("RDY remained asserted after end-communication: %d", ret);
+            recovery_needed = true;
+        }
+    }
+
+    if (recovery_needed) {
+        iqs5xx_schedule_recovery(data);
+    }
 }
 
 static void iqs5xx_rdy_handler(const struct device *port, struct gpio_callback *cb,
@@ -313,6 +679,7 @@ static void iqs5xx_rdy_handler(const struct device *port, struct gpio_callback *
 
 static int iqs5xx_setup_device(const struct device *dev) {
     const struct iqs5xx_config *config = dev->config;
+    struct iqs5xx_data *data = dev->data;
     int ret;
 
     // ACK any pending reset signal first.
@@ -359,8 +726,14 @@ static int iqs5xx_setup_device(const struct device *dev) {
     k_msleep(10);
 
     // Enable event mode and trackpad events.
-    ret = iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONFIG_1,
-                            IQS5XX_EVENT_MODE | IQS5XX_TP_EVENT | IQS5XX_GESTURE_EVENT);
+    uint8_t event_config = IQS5XX_EVENT_MODE | IQS5XX_TP_EVENT | IQS5XX_GESTURE_EVENT;
+    if (config->low_power) {
+        /* Proximity wakes the controller from LP1/LP2 before a full touch or
+         * movement report is available. Keep it as an event source so RDY
+         * also wakes the host-side work path promptly. */
+        event_config |= IQS5XX_PROX_EVENT;
+    }
+    ret = iqs5xx_write_reg8(dev, IQS5XX_SYSTEM_CONFIG_1, event_config);
     if (ret < 0) {
         LOG_ERR("Failed to configure event mode: %d", ret);
         return ret;
@@ -385,6 +758,11 @@ static int iqs5xx_setup_device(const struct device *dev) {
             LOG_ERR("Failed to set active report rate: %d", ret);
             return ret;
         }
+    }
+
+    ret = iqs5xx_configure_low_power(dev);
+    if (ret < 0) {
+        return ret;
     }
 
     // TODO: Expose these through dts bindings.
@@ -427,6 +805,28 @@ static int iqs5xx_setup_device(const struct device *dev) {
         return ret;
     }
 
+    if (config->three_finger_swipe || config->edge_motion) {
+        ret = iqs5xx_read_reg16(dev, IQS5XX_X_RESOLUTION, &data->x_resolution);
+        if (ret < 0) {
+            LOG_ERR("Failed to read X resolution for coordinate features: %d", ret);
+            return ret;
+        }
+
+        ret = iqs5xx_read_reg16(dev, IQS5XX_Y_RESOLUTION, &data->y_resolution);
+        if (ret < 0) {
+            LOG_ERR("Failed to read Y resolution for coordinate features: %d", ret);
+            return ret;
+        }
+    }
+
+    if (config->three_finger_swipe) {
+        ret = iqs5xx_write_reg8(dev, IQS5XX_MAX_MULTITOUCHES, 3);
+        if (ret < 0) {
+            LOG_ERR("Failed to enable three simultaneous touches: %d", ret);
+            return ret;
+        }
+    }
+
     // Configure axes.
     uint8_t xy_config = 0;
     xy_config |= config->flip_x ? IQS5XX_FLIP_X : 0;
@@ -467,7 +867,11 @@ static int iqs5xx_init(const struct device *dev) {
 
     data->dev = dev;
     k_work_init(&data->work, iqs5xx_work_handler);
+    k_work_init_delayable(&data->recovery_work, iqs5xx_recovery_work_handler);
     k_work_init_delayable(&data->button_release_work, iqs5xx_button_release_work_handler);
+    k_work_init_delayable(&data->edge_motion_work, iqs5xx_edge_motion_work_handler);
+    data->awaiting_neutral = true;
+    data->recovery_attempts = 0;
 
     // Configure reset GPIO if available.
     if (config->reset_gpio.port) {
@@ -534,6 +938,7 @@ static int iqs5xx_init(const struct device *dev) {
     }
 
     data->initialized = true;
+    iqs5xx_schedule_recovery(data);
     LOG_INF("IQS5xx trackpad initialized");
 
     return 0;
@@ -549,6 +954,11 @@ static int iqs5xx_init(const struct device *dev) {
         .one_finger_tap = DT_INST_PROP(n, one_finger_tap),                                         \
         .press_and_hold = DT_INST_PROP(n, press_and_hold),                                         \
         .two_finger_tap = DT_INST_PROP(n, two_finger_tap),                                         \
+        .three_finger_swipe = DT_INST_PROP(n, three_finger_swipe),                                 \
+        .three_finger_swipe_invert_x = DT_INST_PROP(n, three_finger_swipe_invert_x),               \
+        .three_finger_swipe_invert_y = DT_INST_PROP(n, three_finger_swipe_invert_y),               \
+        .three_finger_swipe_threshold_percent =                                                    \
+            DT_INST_PROP_OR(n, three_finger_swipe_threshold_percent, 18),                          \
         .scroll = DT_INST_PROP(n, scroll),                                                         \
         .natural_scroll_x = DT_INST_PROP(n, natural_scroll_x),                                     \
         .natural_scroll_y = DT_INST_PROP(n, natural_scroll_y),                                     \
@@ -559,6 +969,20 @@ static int iqs5xx_init(const struct device *dev) {
         .bottom_beta = DT_INST_PROP_OR(n, bottom_beta, 5),                                         \
         .stationary_threshold = DT_INST_PROP_OR(n, stationary_threshold, 5),                       \
         .report_rate_active_ms = DT_INST_PROP_OR(n, report_rate_active_ms, 10),                    \
+        .low_power = DT_INST_PROP(n, low_power),                                                   \
+        .low_power_idle_timeout_s = DT_INST_PROP_OR(n, low_power_idle_timeout_s, 5),              \
+        .low_power_lp1_timeout_s = DT_INST_PROP_OR(n, low_power_lp1_timeout_s, 300),              \
+        .low_power_lp1_report_rate_ms =                                                           \
+            DT_INST_PROP_OR(n, low_power_lp1_report_rate_ms, 80),                                 \
+        .low_power_lp2_report_rate_ms =                                                           \
+            DT_INST_PROP_OR(n, low_power_lp2_report_rate_ms, 320),                                \
+        .edge_motion = DT_INST_PROP(n, edge_motion),                                               \
+        .edge_motion_margin_percent = DT_INST_PROP_OR(n, edge_motion_margin_percent, 6),           \
+        .edge_motion_delay_ms = DT_INST_PROP_OR(n, edge_motion_delay_ms, 120),                     \
+        .edge_motion_interval_ms = DT_INST_PROP_OR(n, edge_motion_interval_ms, 16),                \
+        .edge_motion_ramp_ms = DT_INST_PROP_OR(n, edge_motion_ramp_ms, 800),                       \
+        .edge_motion_min_step = DT_INST_PROP_OR(n, edge_motion_min_step, 1),                       \
+        .edge_motion_max_step = DT_INST_PROP_OR(n, edge_motion_max_step, 8),                       \
     };                                                                                             \
     DEVICE_DT_INST_DEFINE(n, iqs5xx_init, NULL, &iqs5xx_data_##n, &iqs5xx_config_##n, POST_KERNEL, \
                           CONFIG_INPUT_INIT_PRIORITY, NULL);

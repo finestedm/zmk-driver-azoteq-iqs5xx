@@ -14,6 +14,13 @@
 /* Active mode report rate (uint16, ms). Chip default 10 = 100Hz. Lowering
  * to 5-7 ms gives 140-200Hz for smoother tracking under fast motion. */
 #define IQS5XX_REPORT_RATE_ACTIVE 0x057A
+#define IQS5XX_REPORT_RATE_LP1 0x0580
+#define IQS5XX_REPORT_RATE_LP2 0x0582
+#define IQS5XX_TIMEOUT_IDLE 0x0586
+#define IQS5XX_TIMEOUT_LP1 0x0587
+
+#define IQS5XX_X_RESOLUTION 0x066E
+#define IQS5XX_Y_RESOLUTION 0x0670
 
 #define IQS5XX_END_COMM_WINDOW 0xEEEE
 
@@ -111,6 +118,7 @@
 
 // Axes configuration.
 #define IQS5XX_XY_CONFIG_0 0x0669
+#define IQS5XX_MAX_MULTITOUCHES 0x066A
 #define IQS5XX_FLIP_X BIT(0)
 #define IQS5XX_FLIP_Y BIT(1)
 #define IQS5XX_SWITCH_XY_AXIS BIT(2)
@@ -125,6 +133,10 @@ struct iqs5xx_config {
     bool press_and_hold;
     bool two_finger_tap;
     uint16_t press_and_hold_time;
+    bool three_finger_swipe;
+    bool three_finger_swipe_invert_x;
+    bool three_finger_swipe_invert_y;
+    uint8_t three_finger_swipe_threshold_percent;
 
     // Scrolling configuration.
     bool scroll;
@@ -142,18 +154,49 @@ struct iqs5xx_config {
 
     // Active-mode report rate in ms; 0 = leave chip at default.
     uint16_t report_rate_active_ms;
+
+    // Automatic low-power configuration.
+    bool low_power;
+    uint8_t low_power_idle_timeout_s;
+    uint16_t low_power_lp1_timeout_s;
+    uint16_t low_power_lp1_report_rate_ms;
+    uint16_t low_power_lp2_report_rate_ms;
+
+    // Cursor continuation at the edge during press-and-hold drag only.
+    bool edge_motion;
+    uint8_t edge_motion_margin_percent;
+    uint16_t edge_motion_delay_ms;
+    uint16_t edge_motion_interval_ms;
+    uint16_t edge_motion_ramp_ms;
+    uint8_t edge_motion_min_step;
+    uint8_t edge_motion_max_step;
 };
 
 struct iqs5xx_data {
     const struct device *dev;
     struct gpio_callback rdy_cb;
     struct k_work work;
+    struct k_work_delayable recovery_work;
     struct k_work_delayable button_release_work;
+    struct k_work_delayable edge_motion_work;
     // TODO: Pack flags into a bitfield to save space.
     bool initialized;
+    bool awaiting_neutral;
+    uint8_t recovery_attempts;
     // Flag to indicate if the button was pressed in a previous cycle.
     uint8_t buttons_pressed;
     bool active_hold;
+    uint8_t finger_count;
+    bool edge_motion_pending;
+    int8_t edge_motion_dir_x;
+    int8_t edge_motion_dir_y;
+    int64_t edge_motion_started_at;
+    bool three_finger_session_active;
+    bool three_finger_swipe_triggered;
+    uint16_t three_finger_start_x;
+    uint16_t three_finger_start_y;
+    uint16_t x_resolution;
+    uint16_t y_resolution;
     // Scroll accumulators.
     int16_t scroll_x_acc;
     int16_t scroll_y_acc;

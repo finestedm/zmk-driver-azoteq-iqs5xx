@@ -23,6 +23,33 @@ properties:
   two-finger-tap:
     type: boolean
     description: "Register two finger tap gestures and report them as a right click"
+
+  three-finger-swipe:
+    type: boolean
+    description: |
+      Recognize dominant-axis movement of three simultaneous touches. Swipes
+      left, right, up, and down emit INPUT_BTN_3 through INPUT_BTN_6 so a
+      central ZMK input processor can map them to operating-system shortcuts.
+
+  three-finger-swipe-invert-x:
+    type: boolean
+    description: |
+      Invert the recognized three-finger swipe direction. Use this when a
+      downstream input processor also inverts normal X movement.
+
+  three-finger-swipe-invert-y:
+    type: boolean
+    description: |
+      Invert the recognized three-finger swipe direction on the Y axis. Use
+      this when a downstream input processor also inverts normal Y movement.
+
+  three-finger-swipe-threshold-percent:
+    type: int
+    description: |
+      Dominant-axis centroid travel required to trigger a swipe, expressed as
+      a percentage of the corresponding axis resolution. Values are clamped
+      to 1-50.
+    default: 18
   
   scroll:
     type: boolean
@@ -72,3 +99,75 @@ properties:
       chip at whatever it last had. 5ms (200Hz) is the practical floor for the
       IQS572 — going faster risks the chip not finishing its sense cycle in time.
     default: 10
+
+  low-power:
+    type: boolean
+    description: |
+      Enable the IQS5xx automatic Idle -> LP1 -> LP2 state machine. LP1 and
+      LP2 continue scanning the full trackpad for proximity, so touching the
+      surface returns the controller to active mode without a reset pin.
+
+  low-power-idle-timeout-s:
+    type: int
+    description: |
+      Number of seconds without touch in Idle mode before entering LP1.
+    default: 5
+
+  low-power-lp1-timeout-s:
+    type: int
+    description: |
+      Approximate seconds spent in LP1 before entering LP2. The hardware
+      stores this value in 20-second units, so the driver rounds up. Set to 0
+      to remain in LP1 indefinitely.
+    default: 300
+
+  low-power-lp1-report-rate-ms:
+    type: int
+    description: |
+      Trackpad scan interval in LP1. A longer interval saves more power but
+      adds up to this much latency to touch wake-up.
+    default: 80
+
+  low-power-lp2-report-rate-ms:
+    type: int
+    description: |
+      Trackpad scan interval in LP2. A longer interval saves more power but
+      adds up to this much latency to touch wake-up.
+    default: 320
+
+  edge-motion:
+    type: boolean
+    description: |
+      Continue cursor movement while exactly one finger is held in an edge
+      zone during the controller's press-and-hold drag. It never activates
+      for ordinary pointer movement or scrolling.
+
+  edge-motion-margin-percent:
+    type: int
+    description: "Width of each edge zone as a percentage of the active area"
+    default: 6
+
+  edge-motion-delay-ms:
+    type: int
+    description: "Delay before continued cursor movement starts at an edge"
+    default: 120
+
+  edge-motion-interval-ms:
+    type: int
+    description: "Interval between synthetic cursor reports during edge motion"
+    default: 16
+
+  edge-motion-ramp-ms:
+    type: int
+    description: "Time for edge-motion speed to ramp from minimum to maximum"
+    default: 800
+
+  edge-motion-min-step:
+    type: int
+    description: "Initial cursor delta per edge-motion report"
+    default: 1
+
+  edge-motion-max-step:
+    type: int
+    description: "Maximum cursor delta per edge-motion report"
+    default: 8
