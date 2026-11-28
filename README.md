@@ -22,11 +22,13 @@ Feel free to send a pull request if you test with any of the following models:
 - Single finger tap: Reported as a left click.
 - Two finger tap: Reported as a right click.
 - Press and hold: Reported as a continuos left click (allows click and drag).
+- Tap-drag: a tap followed by a second touch holds the left button for dragging.
 - Vertical scroll.
 - Horizontal scroll.
 - Driver-recognized four-direction three-finger swipe.
 - Optional automatic two-stage low-power mode with touch wake-up.
-- Optional edge continuation during press-and-hold drag.
+- Optional adaptive low-speed pointer gain for smoother precise movement.
+- Optional edge continuation during press-and-hold or tap-drag.
 
 ## Usage
 
@@ -58,6 +60,8 @@ Feel free to send a pull request if you test with any of the following models:
         one-finger-tap;
         press-and-hold;
         press-and-hold-time = <250>;
+        tap-drag;
+        tap-drag-timeout-ms = <300>;
         two-finger-tap;
         three-finger-swipe;
         three-finger-swipe-invert-y;
@@ -70,10 +74,14 @@ Feel free to send a pull request if you test with any of the following models:
         bottom-beta = <5>;
         stationary-threshold = <5>;
 
-        /* After 5s idle use LP1; after 5min in LP1 use deeper LP2. */
+        /* Smooth and amplify only small deltas; fast swipes stay unchanged. */
+        low-speed-gain-percent = <220>;
+        low-speed-threshold = <6>;
+
+        /* After 30s idle use LP1; after 180s in LP1 use deeper LP2. */
         low-power;
-        low-power-idle-timeout-s = <5>;
-        low-power-lp1-timeout-s = <300>;
+        low-power-idle-timeout-s = <30>;
+        low-power-lp1-timeout-s = <180>;
         low-power-lp1-report-rate-ms = <80>;
         low-power-lp2-report-rate-ms = <320>;
 
@@ -98,11 +106,15 @@ not use the lower-current ALP channel because its electrode selection,
 sensitivity, and ATI setup are hardware-specific. It also does not use the
 controller's suspend state, which would require a separate wake signal.
 
-Edge motion is gated by the controller's `press-and-hold` gesture and one
+Edge motion is gated by a driver-owned `press-and-hold` or `tap-drag` and one
 active contact. Entering another gesture, lifting the finger, leaving the edge
-zone, or releasing the hold cancels synthetic movement immediately. Speed
+zone, or releasing the drag cancels synthetic movement immediately. Speed
 ramps from `edge-motion-min-step` to `edge-motion-max-step` so selecting text
 near an edge starts controllably but can continue across a larger document.
+
+Adaptive low-speed gain scales only small relative deltas and preserves the
+fractional remainder between reports. This avoids quantization gaps during
+precise motion while leaving fast movement at its original 1x gain.
 
 The IQS5xx gesture engine does not provide a native three-finger swipe. When
 `three-finger-swipe` is enabled, the driver reads the first three absolute
