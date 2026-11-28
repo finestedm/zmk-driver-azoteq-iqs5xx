@@ -131,8 +131,10 @@ struct iqs5xx_config {
     // Gesture configuration.
     bool one_finger_tap;
     bool press_and_hold;
+    bool tap_drag;
     bool two_finger_tap;
     uint16_t press_and_hold_time;
+    uint16_t tap_drag_timeout_ms;
     bool three_finger_swipe;
     bool three_finger_swipe_invert_x;
     bool three_finger_swipe_invert_y;
@@ -155,6 +157,10 @@ struct iqs5xx_config {
     // Active-mode report rate in ms; 0 = leave chip at default.
     uint16_t report_rate_active_ms;
 
+    // Adaptive gain for precise low-speed pointer movement.
+    uint16_t low_speed_gain_percent;
+    uint16_t low_speed_threshold;
+
     // Automatic low-power configuration.
     bool low_power;
     uint8_t low_power_idle_timeout_s;
@@ -162,7 +168,7 @@ struct iqs5xx_config {
     uint16_t low_power_lp1_report_rate_ms;
     uint16_t low_power_lp2_report_rate_ms;
 
-    // Cursor continuation at the edge during press-and-hold drag only.
+    // Cursor continuation at the edge during any driver-owned drag.
     bool edge_motion;
     uint8_t edge_motion_margin_percent;
     uint16_t edge_motion_delay_ms;
@@ -186,6 +192,9 @@ struct iqs5xx_data {
     // Flag to indicate if the button was pressed in a previous cycle.
     uint8_t buttons_pressed;
     bool active_hold;
+    bool tap_drag_armed;
+    bool tap_drag_active;
+    int64_t tap_drag_deadline;
     uint8_t finger_count;
     bool edge_motion_pending;
     int8_t edge_motion_dir_x;
@@ -200,4 +209,6 @@ struct iqs5xx_data {
     // Scroll accumulators.
     int16_t scroll_x_acc;
     int16_t scroll_y_acc;
+    int16_t low_speed_x_remainder;
+    int16_t low_speed_y_remainder;
 };

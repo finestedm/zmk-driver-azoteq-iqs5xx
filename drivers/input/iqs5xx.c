@@ -148,6 +148,81 @@ static int iqs5xx_end_comm_window(const struct device *dev) {
     return i2c_write_dt(&config->i2c, buf, sizeof(buf));
 }
 
+static bool iqs5xx_drag_active(const struct iqs5xx_data *data) {
+    return data->active_hold || data->tap_drag_active;
+}
+
+static void iqs5xx_set_button(struct iqs5xx_data *data, uint16_t code, bool pressed) {
+    uint8_t bit = BIT(code - INPUT_BTN_0);
+    bool currently_pressed = (data->buttons_pressed & bit) != 0;
+
+    if (pressed == currently_pressed) {
+        return;
+    }
+
+    input_report_key(data->dev, code, pressed ? 1 : 0, true, K_FOREVER);
+    if (pressed) {
+        data->buttons_pressed |= bit;
+    } else {
+        data->buttons_pressed &= ~bit;
+    }
+}
+
+static void iqs5xx_reset_low_speed_remainders(struct iqs5xx_data *data) {
+    data->low_speed_x_remainder = 0;
+    data->low_speed_y_remainder = 0;
+}
+
+static int16_t iqs5xx_scale_pointer_axis(int16_t delta, uint16_t gain_percent,
+                                         int16_t *remainder) {
+    int32_t numerator = (int32_t)delta * gain_percent + *remainder;
+    int32_t scaled = numerator / 100;
+
+    if (scaled > 32767) {
+        *remainder = 0;
+        return 32767;
+    }
+    if (scaled < -32768) {
+        *remainder = 0;
+        return -32768;
+    }
+
+    *remainder = numerator % 100;
+    return (int16_t)scaled;
+}
+
+static void iqs5xx_apply_low_speed_gain(struct iqs5xx_data *data, int16_t *rel_x,
+                                        int16_t *rel_y) {
+    const struct iqs5xx_config *config = data->dev->config;
+    uint16_t abs_x = *rel_x < 0 ? (uint16_t)(-(int32_t)*rel_x) : (uint16_t)*rel_x;
+    uint16_t abs_y = *rel_y < 0 ? (uint16_t)(-(int32_t)*rel_y) : (uint16_t)*rel_y;
+    uint16_t speed = MAX(abs_x, abs_y);
+
+    if (config->low_speed_gain_percent <= 100 || config->low_speed_threshold == 0 ||
+        speed == 0 || speed > config->low_speed_threshold) {
+        iqs5xx_reset_low_speed_remainders(data);
+        return;
+    }
+
+    uint16_t gain_percent = config->low_speed_gain_percent;
+    if (config->low_speed_threshold > 1) {
+        gain_percent = 100 +
+                       ((uint32_t)(config->low_speed_gain_percent - 100) *
+                        (config->low_speed_threshold - speed)) /
+                           (config->low_speed_threshold - 1);
+    }
+
+    if (gain_percent <= 100) {
+        iqs5xx_reset_low_speed_remainders(data);
+        return;
+    }
+
+    *rel_x = iqs5xx_scale_pointer_axis(*rel_x, gain_percent,
+                                       &data->low_speed_x_remainder);
+    *rel_y = iqs5xx_scale_pointer_axis(*rel_y, gain_percent,
+                                       &data->low_speed_y_remainder);
+}
+
 static int iqs5xx_configure_low_power(const struct device *dev) {
     const struct iqs5xx_config *config = dev->config;
     int ret;
@@ -203,7 +278,7 @@ static void iqs5xx_edge_motion_work_handler(struct k_work *work) {
     struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, edge_motion_work);
     const struct iqs5xx_config *config = data->dev->config;
 
-    if (!data->edge_motion_pending || !data->active_hold || data->finger_count != 1 ||
+    if (!data->edge_motion_pending || !iqs5xx_drag_active(data) || data->finger_count != 1 ||
         (data->edge_motion_dir_x == 0 && data->edge_motion_dir_y == 0)) {
         iqs5xx_cancel_edge_motion(data);
         return;
@@ -255,7 +330,7 @@ static void iqs5xx_update_edge_motion(struct iqs5xx_data *data, int16_t rel_x, i
                                       uint16_t abs_x, uint16_t abs_y) {
     const struct iqs5xx_config *config = data->dev->config;
 
-    if (!config->edge_motion || !data->active_hold || data->finger_count != 1 ||
+    if (!config->edge_motion || !iqs5xx_drag_active(data) || data->finger_count != 1 ||
         data->x_resolution == 0 || data->y_resolution == 0) {
         iqs5xx_cancel_edge_motion(data);
         return;
@@ -306,13 +381,11 @@ static void iqs5xx_button_release_work_handler(struct k_work *work) {
     // TODO: This loop should only deactivate one button.
     // Log a warning when that is not the case.
     for (int i = 0; i < 3; i++) {
-        LOG_INF("Releasing synthetic button");
-        if (data->buttons_pressed & BIT(i)) {
-            input_report_key(data->dev, INPUT_BTN_0 + i, 0, true, K_FOREVER);
-            // Turn off the bit.
-            // NOTE: This is a potential race.
-            data->buttons_pressed &= ~BIT(i);
+        if (i == 0 && iqs5xx_drag_active(data)) {
+            continue;
         }
+        LOG_INF("Releasing synthetic button");
+        iqs5xx_set_button(data, INPUT_BTN_0 + i, false);
     }
 }
 
@@ -322,7 +395,7 @@ static void iqs5xx_release_all_buttons(struct iqs5xx_data *data) {
 
     for (int i = 0; i < 3; i++) {
         bool pressed = (data->buttons_pressed & BIT(i)) != 0 ||
-                       (i == 0 && data->active_hold);
+                       (i == 0 && iqs5xx_drag_active(data));
         if (pressed) {
             input_report_key(data->dev, INPUT_BTN_0 + i, 0, true, K_FOREVER);
         }
@@ -330,6 +403,8 @@ static void iqs5xx_release_all_buttons(struct iqs5xx_data *data) {
 
     data->buttons_pressed = 0;
     data->active_hold = false;
+    data->tap_drag_armed = false;
+    data->tap_drag_active = false;
 }
 
 static void iqs5xx_reset_runtime_state(struct iqs5xx_data *data) {
@@ -339,6 +414,7 @@ static void iqs5xx_reset_runtime_state(struct iqs5xx_data *data) {
     data->three_finger_swipe_triggered = false;
     data->scroll_x_acc = 0;
     data->scroll_y_acc = 0;
+    iqs5xx_reset_low_speed_remainders(data);
 }
 
 static void iqs5xx_schedule_recovery(struct iqs5xx_data *data) {
@@ -530,6 +606,7 @@ static void iqs5xx_work_handler(struct k_work *work) {
         goto end_comm;
     }
 
+    uint8_t previous_finger_count = data->finger_count;
     data->finger_count = num_fingers;
     if (data->awaiting_neutral) {
         /* Never inherit a latched contact or gesture from the controller
@@ -545,6 +622,9 @@ static void iqs5xx_work_handler(struct k_work *work) {
     if (num_fingers != 1) {
         iqs5xx_cancel_edge_motion(data);
     }
+
+    bool finger_down = previous_finger_count == 0 && num_fingers == 1;
+    bool finger_up = previous_finger_count > 0 && num_fingers == 0;
 
     /*
      * RR_MISSED is the chip's own "I had a sample ready but the host
@@ -566,23 +646,42 @@ static void iqs5xx_work_handler(struct k_work *work) {
 
     bool tp_movement = (sys_info_1 & IQS5XX_TP_MOVEMENT) != 0;
     bool scroll = (gesture_events_1 & IQS5XX_SCROLL) != 0;
+    bool ended_tap_drag = false;
+    int64_t now = k_uptime_get();
+
+    if (data->tap_drag_armed && now > data->tap_drag_deadline) {
+        data->tap_drag_armed = false;
+    }
+
+    if (data->tap_drag_active && (finger_up || num_fingers != 1 || scroll)) {
+        data->tap_drag_active = false;
+        ended_tap_drag = true;
+        iqs5xx_cancel_edge_motion(data);
+        if (!data->active_hold) {
+            iqs5xx_set_button(data, LEFT_BUTTON_CODE, false);
+        }
+    }
+
+    if (config->tap_drag && finger_down && data->tap_drag_armed &&
+        now <= data->tap_drag_deadline) {
+        data->tap_drag_armed = false;
+        k_work_cancel_delayable(&data->button_release_work);
+
+        /* Complete the first tap's up transition before holding the second
+         * contact as a drag. */
+        iqs5xx_set_button(data, LEFT_BUTTON_CODE, false);
+        iqs5xx_set_button(data, LEFT_BUTTON_CODE, true);
+        data->tap_drag_active = true;
+    }
+
     if (!scroll) {
         // Clear accumulators if we're not actively scrolling.
         data->scroll_x_acc = 0;
         data->scroll_y_acc = 0;
     }
 
-    uint16_t button_code;
-    bool button_pressed = false;
-    if (gesture_events_0 & IQS5XX_SINGLE_TAP) {
-        button_pressed = true;
-        button_code = INPUT_BTN_0;
-    } else if (gesture_events_1 & IQS5XX_TWO_FINGER_TAP) {
-        button_pressed = true;
-        button_code = INPUT_BTN_1;
-    }
-
-    bool hold_became_active = (gesture_events_0 & IQS5XX_PRESS_AND_HOLD) && !data->active_hold;
+    bool hold_became_active = (gesture_events_0 & IQS5XX_PRESS_AND_HOLD) &&
+                              !data->active_hold && !data->tap_drag_active;
     bool hold_released = !(gesture_events_0 & IQS5XX_PRESS_AND_HOLD) && data->active_hold;
 
     /* rel_x/rel_y already pulled in the burst read above. */
@@ -593,24 +692,38 @@ static void iqs5xx_work_handler(struct k_work *work) {
     // sync to ensure that the input subsystem processes things in order.
     if (hold_became_active) {
         LOG_INF("Hold became active");
-        input_report_key(dev, LEFT_BUTTON_CODE, 1, true, K_FOREVER);
+        data->tap_drag_armed = false;
+        k_work_cancel_delayable(&data->button_release_work);
+        iqs5xx_set_button(data, LEFT_BUTTON_CODE, true);
         data->active_hold = true;
     } else if (hold_released) {
         LOG_INF("Hold became inactive");
-        input_report_key(dev, LEFT_BUTTON_CODE, 0, true, K_FOREVER);
         data->active_hold = false;
         iqs5xx_cancel_edge_motion(data);
-    } else if (button_pressed) {
-        // Cancel any pending release.
+        if (!data->tap_drag_active) {
+            iqs5xx_set_button(data, LEFT_BUTTON_CODE, false);
+        }
+    }
+
+    if ((gesture_events_0 & IQS5XX_SINGLE_TAP) && !ended_tap_drag &&
+        !iqs5xx_drag_active(data)) {
         k_work_cancel_delayable(&data->button_release_work);
-
-        // Press the button immediately.
-        input_report_key(dev, button_code, 1, true, K_FOREVER);
-        data->buttons_pressed |= BIT(button_code - INPUT_BTN_0);
-
-        // Schedule release after 100ms.
+        iqs5xx_set_button(data, LEFT_BUTTON_CODE, true);
         k_work_schedule(&data->button_release_work, K_MSEC(100));
-    } else if (scroll) {
+
+        if (config->tap_drag) {
+            data->tap_drag_armed = true;
+            data->tap_drag_deadline = now + config->tap_drag_timeout_ms;
+        }
+    } else if (gesture_events_1 & IQS5XX_TWO_FINGER_TAP) {
+        data->tap_drag_armed = false;
+        k_work_cancel_delayable(&data->button_release_work);
+        iqs5xx_set_button(data, RIGHT_BUTTON_CODE, true);
+        k_work_schedule(&data->button_release_work, K_MSEC(100));
+    }
+
+    if (scroll) {
+        iqs5xx_reset_low_speed_remainders(data);
         // TODO: Expose this divisor.
         int16_t scroll_div = 32;
 
@@ -627,7 +740,7 @@ static void iqs5xx_work_handler(struct k_work *work) {
                                 K_FOREVER);
                 data->scroll_x_acc %= scroll_div;
             }
-            goto end_comm;
+            goto update_edge_motion;
         }
         if (rel_y != 0) {
             if (config->natural_scroll_y) {
@@ -640,15 +753,17 @@ static void iqs5xx_work_handler(struct k_work *work) {
                 data->scroll_y_acc %= scroll_div;
             }
 
-            goto end_comm;
+            goto update_edge_motion;
         }
     } else if (tp_movement) {
+        iqs5xx_apply_low_speed_gain(data, &rel_x, &rel_y);
         if (rel_x != 0 || rel_y != 0) {
             input_report_rel(dev, INPUT_REL_X, rel_x, false, K_FOREVER);
             input_report_rel(dev, INPUT_REL_Y, rel_y, true, K_FOREVER);
         }
     }
 
+update_edge_motion:
     iqs5xx_update_edge_motion(data, rel_x, rel_y, finger_x[0], finger_y[0]);
 
 end_comm:
@@ -953,6 +1068,7 @@ static int iqs5xx_init(const struct device *dev) {
         .reset_gpio = GPIO_DT_SPEC_INST_GET_OR(n, reset_gpios, {0}),                               \
         .one_finger_tap = DT_INST_PROP(n, one_finger_tap),                                         \
         .press_and_hold = DT_INST_PROP(n, press_and_hold),                                         \
+        .tap_drag = DT_INST_PROP(n, tap_drag),                                                     \
         .two_finger_tap = DT_INST_PROP(n, two_finger_tap),                                         \
         .three_finger_swipe = DT_INST_PROP(n, three_finger_swipe),                                 \
         .three_finger_swipe_invert_x = DT_INST_PROP(n, three_finger_swipe_invert_x),               \
@@ -963,15 +1079,18 @@ static int iqs5xx_init(const struct device *dev) {
         .natural_scroll_x = DT_INST_PROP(n, natural_scroll_x),                                     \
         .natural_scroll_y = DT_INST_PROP(n, natural_scroll_y),                                     \
         .press_and_hold_time = DT_INST_PROP_OR(n, press_and_hold_time, 250),                       \
+        .tap_drag_timeout_ms = DT_INST_PROP_OR(n, tap_drag_timeout_ms, 300),                       \
         .switch_xy = DT_INST_PROP(n, switch_xy),                                                   \
         .flip_x = DT_INST_PROP(n, flip_x),                                                         \
         .flip_y = DT_INST_PROP(n, flip_y),                                                         \
         .bottom_beta = DT_INST_PROP_OR(n, bottom_beta, 5),                                         \
         .stationary_threshold = DT_INST_PROP_OR(n, stationary_threshold, 5),                       \
         .report_rate_active_ms = DT_INST_PROP_OR(n, report_rate_active_ms, 10),                    \
+        .low_speed_gain_percent = DT_INST_PROP_OR(n, low_speed_gain_percent, 100),                 \
+        .low_speed_threshold = DT_INST_PROP_OR(n, low_speed_threshold, 6),                         \
         .low_power = DT_INST_PROP(n, low_power),                                                   \
-        .low_power_idle_timeout_s = DT_INST_PROP_OR(n, low_power_idle_timeout_s, 5),              \
-        .low_power_lp1_timeout_s = DT_INST_PROP_OR(n, low_power_lp1_timeout_s, 300),              \
+        .low_power_idle_timeout_s = DT_INST_PROP_OR(n, low_power_idle_timeout_s, 30),             \
+        .low_power_lp1_timeout_s = DT_INST_PROP_OR(n, low_power_lp1_timeout_s, 180),              \
         .low_power_lp1_report_rate_ms =                                                           \
             DT_INST_PROP_OR(n, low_power_lp1_report_rate_ms, 80),                                 \
         .low_power_lp2_report_rate_ms =                                                           \
