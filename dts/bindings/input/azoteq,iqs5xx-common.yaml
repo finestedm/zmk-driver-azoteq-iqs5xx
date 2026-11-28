@@ -20,6 +20,17 @@ properties:
     description: "Time in ms (in addition to the tap time) it takes to register a press and hold gesture"
     default: 250
 
+  tap-drag:
+    type: boolean
+    description: |
+      Hold the left mouse button when a second one-finger contact starts
+      shortly after a single tap, allowing tap-then-drag gestures.
+
+  tap-drag-timeout-ms:
+    type: int
+    description: "Maximum time between the first tap and the second touch of a tap-drag"
+    default: 300
+
   two-finger-tap:
     type: boolean
     description: "Register two finger tap gestures and report them as a right click"
@@ -100,6 +111,18 @@ properties:
       IQS572 — going faster risks the chip not finishing its sense cycle in time.
     default: 10
 
+  low-speed-gain-percent:
+    type: int
+    description: |
+      Maximum adaptive gain applied to small pointer deltas. Gain tapers to
+      100 percent at low-speed-threshold. Values at or below 100 disable it.
+    default: 100
+
+  low-speed-threshold:
+    type: int
+    description: "Largest raw delta magnitude included in adaptive low-speed gain"
+    default: 6
+
   low-power:
     type: boolean
     description: |
@@ -111,7 +134,7 @@ properties:
     type: int
     description: |
       Number of seconds without touch in Idle mode before entering LP1.
-    default: 5
+    default: 30
 
   low-power-lp1-timeout-s:
     type: int
@@ -119,7 +142,7 @@ properties:
       Approximate seconds spent in LP1 before entering LP2. The hardware
       stores this value in 20-second units, so the driver rounds up. Set to 0
       to remain in LP1 indefinitely.
-    default: 300
+    default: 180
 
   low-power-lp1-report-rate-ms:
     type: int
@@ -139,8 +162,8 @@ properties:
     type: boolean
     description: |
       Continue cursor movement while exactly one finger is held in an edge
-      zone during the controller's press-and-hold drag. It never activates
-      for ordinary pointer movement or scrolling.
+      zone during press-and-hold or tap-drag. It never activates for ordinary
+      pointer movement or scrolling.
 
   edge-motion-margin-percent:
     type: int
